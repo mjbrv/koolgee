@@ -125,7 +125,7 @@ TOOLS: list[dict] = [
         {
             "after_cell_id": {
                 "type": "string",
-                "description": "Id of the cell the new one goes after; \"\" to put it first.",
+                "description": "Id of the cell the new one goes after. Leave it an empty string to put the new cell first.",
             },
             "cell_type": {"type": "string", "enum": ["code", "markdown"]},
             "source": {"type": "string", "description": "The source of the new cell."},

@@ -12,6 +12,7 @@ import {
   OVERVIEW_CELL_CHARS,
   parseEvents,
   readCells,
+  targetCellId,
   resetLabel,
   safePath,
   toolLabel,
@@ -268,5 +269,16 @@ describe('readCells', () => {
   test('one cell alone is never left out', () => {
     expect(readCells(snap, ['c3'])).toContain('id="c3"');
     expect(readCells(snap, [])).toBe('(no cells asked for)');
+  });
+});
+
+describe('targetCellId', () => {
+  it('reads a pair of quote marks as "put it first" for add_cell only', () => {
+    expect(targetCellId('add_cell', { after_cell_id: '""' })).toBe('');
+    expect(targetCellId('add_cell', { after_cell_id: " '' " })).toBe('');
+    expect(targetCellId('add_cell', { after_cell_id: '' })).toBe('');
+    expect(targetCellId('add_cell', { after_cell_id: 'c1' })).toBe('c1');
+    expect(targetCellId('edit_cell', { cell_id: '""' })).toBe('""');
+    expect(targetCellId('run_cell', {})).toBe('');
   });
 });
