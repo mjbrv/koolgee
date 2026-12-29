@@ -445,3 +445,15 @@ export function meter(allowance: IAllowance, now = new Date()): IMeter {
     out
   };
 }
+
+/**
+ * The cell a tool call names. For add_cell an empty id means "put it first";
+ * some models write that as a pair of quote marks, which means the same.
+ */
+export function targetCellId(name: string, input: Record<string, unknown>): string {
+  const id = input.cell_id ?? input.after_cell_id;
+  if (typeof id !== 'string') {
+    return '';
+  }
+  return name === 'add_cell' && /^\s*(""|'')?\s*$/.test(id) ? '' : id;
+}

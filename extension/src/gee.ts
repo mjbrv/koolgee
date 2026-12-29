@@ -31,6 +31,7 @@ import {
   IToolUseBlock,
   parseEvents,
   StreamEvent,
+  targetCellId,
   toolLabel,
   toolUses,
   unanswered,
@@ -349,7 +350,7 @@ export const askGee: JupyterFrontEndPlugin<void> = {
       if (needsNotebook && (!nb || nb.isDisposed)) {
         return { content: 'No notebook is open. Ask the learner to open one.', isError: true };
       }
-      const cellId = (input.cell_id ?? input.after_cell_id ?? '') as string;
+      const cellId = targetCellId(call.name, input);
       const at = nb && cellId ? cellIndex(nb, cellId) : -1;
       // Only add_cell may leave the id empty ("put it first").
       const needsCell = needsNotebook && call.name !== 'add_cell';
