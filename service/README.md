@@ -75,7 +75,7 @@ All in `gee.config.toml`; restart the service after a change.
 | `service.default_plan` | The plan a new account starts on |
 | `service.global_monthly_budget_usd` | A ceiling for all users together; Ask Gee pauses for everyone past it |
 | `service.open_signup`, `signup_code` | Close sign-up, or ask for a code you share with your learners |
-| `service.signups_per_ip_per_day` | Slows down one person making many free accounts |
+| `service.signups_per_ip_per_day` | Slows down one person making many free accounts (an IPv6 caller is counted by its /64 network) |
 | `service.proxies_in_front` | How many reverse proxies sit in front of the service (0 when reached directly) |
 | `service.max_output_tokens`, `max_request_chars` | The most one reply and one request may be |
 | `service.upgrade_url` | Where "Get more" in the app leads |

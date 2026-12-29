@@ -37,7 +37,7 @@ import {
   userMessage
 } from './geechat';
 import { diffLines, IDiffLine } from './geediff';
-import { GEE_ICON_BODY, GeeView, IReplyView, ISignInFields, Proposal } from './geepanel';
+import { GEE_ICON_BODY, GeeView, IReplyView, ISignInFields, Proposal, withoutRemoteMedia } from './geepanel';
 import {
   addCell,
   cellIndex,
@@ -165,6 +165,23 @@ export const askGee: JupyterFrontEndPlugin<void> = {
 
     const renderers = new WeakMap<HTMLElement, ReturnType<IRenderMimeRegistry['createRenderer']>>();
 
+    // Replies are drawn with images from the web taken out (see withoutRemoteMedia).
+    const replyMime = (() => {
+      if (!rendermime) {
+        return null;
+      }
+      const base = rendermime.sanitizer;
+      const more = base as { getIncrementalAutolink?: () => boolean };
+      return rendermime.clone({
+        sanitizer: {
+          sanitize: (dirty, options) => withoutRemoteMedia(base.sanitize(dirty, options)),
+          getAutolink: base.getAutolink ? () => base.getAutolink!() : undefined,
+          allowNamedProperties: base.allowNamedProperties,
+          ...(more.getIncrementalAutolink ? { getIncrementalAutolink: () => more.getIncrementalAutolink!() } : {})
+        }
+      });
+    })();
+
     const view = new GeeView({
       send: text => void ask(text),
       stop: () => stop(),
@@ -209,18 +226,18 @@ export const askGee: JupyterFrontEndPlugin<void> = {
       },
       refresh: () => void refresh(),
       renderMarkdown: (host, text) => {
-        if (!rendermime) {
+        if (!replyMime) {
           host.textContent = text;
           return;
         }
         let renderer = renderers.get(host);
         if (!renderer) {
-          renderer = rendermime.createRenderer('text/markdown');
+          renderer = replyMime.createRenderer('text/markdown');
           renderers.set(host, renderer);
           host.replaceChildren(renderer.node);
         }
         void renderer.renderModel(
-          rendermime.createModel({ data: { 'text/markdown': text }, trusted: false })
+          replyMime.createModel({ data: { 'text/markdown': text }, trusted: false })
         );
       }
     });
@@ -323,7 +340,8 @@ export const askGee: JupyterFrontEndPlugin<void> = {
     async function propose(
       call: IToolUseBlock,
       nb: NotebookPanel | null,
-      reply: IReplyView
+      reply: IReplyView,
+      signal: AbortSignal
     ): Promise<IToolAnswer> {
       const input = call.input;
       const summary = typeof input.summary === 'string' ? input.summary : undefined;
@@ -410,7 +428,7 @@ export const askGee: JupyterFrontEndPlugin<void> = {
             onLocate
           });
           declined = 'The learner chose not to run this cell.';
-          apply = () => runCell(nb!, cellId);
+          apply = () => runCell(nb!, cellId, signal);
           break;
         default: {
           // create_notebook: every cell, one after another, all new.
@@ -456,9 +474,11 @@ export const askGee: JupyterFrontEndPlugin<void> = {
 
     async function runTool(
       call: IToolUseBlock,
-      nb: NotebookPanel | null,
-      reply: IReplyView
+      book: { panel: NotebookPanel | null },
+      reply: IReplyView,
+      signal: AbortSignal
     ): Promise<IToolResultBlock> {
+      const nb = book.panel;
       const live = nb && !nb.isDisposed ? nb : null;
       let answer: IToolAnswer;
       const problem = inputProblem(call.name, call.input);
@@ -466,7 +486,11 @@ export const askGee: JupyterFrontEndPlugin<void> = {
         // Tool inputs are not checked upstream: tell the model what was wrong so it can retry.
         answer = { content: JSON.stringify({ INVALID_INPUT: problem, received: call.input }), isError: true };
       } else if (ASKS_FIRST.has(call.name)) {
-        answer = await propose(call, live, reply);
+        answer = await propose(call, live, reply, signal);
+        if (answer.opened) {
+          // A notebook Gee made is the one the rest of this question is about.
+          book.panel = answer.opened;
+        }
       } else {
         answer = await look(app, live, call.name, call.input);
         reply.note(toolLabel(call.name, call.input));
@@ -534,6 +558,8 @@ export const askGee: JupyterFrontEndPlugin<void> = {
       }
       showAbout();
       const nb = attached?.panel ?? currentPanel();
+      // The notebook the tools act on; create_notebook moves it to the new notebook.
+      const book = { panel: nb };
       const cellLabel = attached ? `Cell ${attachedNumber()}` : null;
       const context = buildContext(nb ? snapshot(nb) : null, attached?.cellId);
 
@@ -596,7 +622,7 @@ export const askGee: JupyterFrontEndPlugin<void> = {
             results.push(
               signal.aborted
                 ? { type: 'tool_result', tool_use_id: call.id, content: STOPPED, is_error: true }
-                : await runTool(call, nb, reply)
+                : await runTool(call, book, reply, signal)
             );
           }
           chat.push({ role: 'user', content: results });

@@ -12,19 +12,21 @@ import { NotebookActions, NotebookPanel } from '@jupyterlab/notebook';
 import { IOutputLike, outputsText } from './errorhelp';
 import { readExercise } from './exercise';
 import {
-  cellInFull,
   clip,
   ICellSnap,
   INotebookSnap,
   notebookOverview,
   OUTPUT_CHARS,
   clipEnd,
+  readCells,
   safePath
 } from './geechat';
 
 export interface IToolAnswer {
   content: string;
   isError?: boolean;
+  /** The notebook a tool opened: later tool calls of the same question act on it. */
+  opened?: NotebookPanel;
 }
 
 const fail = (content: string): IToolAnswer => ({ content, isError: true });
@@ -70,6 +72,9 @@ const noCell = (id: string): IToolAnswer =>
 const TEXT_FILE = /\.(py|md|txt|csv|tsv|json|toml|ya?ml|html?|css|js|ts|ini|cfg|sql|r|sh|env)$/i;
 const SKIP_FOLDER = /^(\.|node_modules$|__pycache__$)/;
 const MAX_FILE_CHARS = 30_000;
+/** Files larger than this are not loaded at all (only the start would be shown anyway). */
+const MAX_READ_BYTES = 400_000;
+const MAX_READ_NOTEBOOK_BYTES = 5_000_000;
 const MAX_SEARCH_FILES = 150;
 const MAX_SEARCH_DEPTH = 3;
 const MAX_SEARCH_BYTES = 400_000;
@@ -109,6 +114,18 @@ async function listFiles(app: JupyterFrontEnd, path: string): Promise<IToolAnswe
 }
 
 async function readFile(app: JupyterFrontEnd, path: string): Promise<IToolAnswer> {
+  // The size first: loading a huge data file would stall the server and the page.
+  const about = await app.serviceManager.contents.get(path, { content: false });
+  if (about.type === 'directory') {
+    return fail(`"${path}" is a folder. Use list_files.`);
+  }
+  const most = about.type === 'notebook' ? MAX_READ_NOTEBOOK_BYTES : MAX_READ_BYTES;
+  if ((about.size ?? 0) > most) {
+    return fail(
+      `"${path}" is ${about.size} bytes, too large to read here (the limit is ${most}). ` +
+        'Suggest code the learner can run to look at part of it.'
+    );
+  }
   const model = await app.serviceManager.contents.get(path, { content: true });
   if (model.type === 'directory') {
     return fail(`"${path}" is a folder. Use list_files.`);
@@ -230,12 +247,7 @@ export async function look(
         if (!panel) {
           return fail(NO_NOTEBOOK);
         }
-        const snap = snapshot(panel);
-        const parts = (input.cell_ids as string[]).map(id => {
-          const at = snap.cells.findIndex(c => c.id === id);
-          return at < 0 ? `(no cell with the id "${id}")` : cellInFull(snap.cells[at], at + 1);
-        });
-        return { content: parts.join('\n') || '(no cells asked for)' };
+        return { content: readCells(snapshot(panel), input.cell_ids as string[]) };
       }
       case 'list_files':
       case 'read_file': {
@@ -310,7 +322,7 @@ export function deleteCell(panel: NotebookPanel, cellId: string): IToolAnswer {
   return { content: `Deleted what was cell ${at + 1}.` };
 }
 
-export async function runCell(panel: NotebookPanel, cellId: string): Promise<IToolAnswer> {
+export async function runCell(panel: NotebookPanel, cellId: string, stop?: AbortSignal): Promise<IToolAnswer> {
   const at = cellIndex(panel, cellId);
   if (at < 0) {
     return noCell(cellId);
@@ -321,7 +333,38 @@ export async function runCell(panel: NotebookPanel, cellId: string): Promise<ITo
   }
   panel.content.activeCellIndex = at;
   panel.content.deselectAll();
-  const ok = await NotebookActions.run(panel.content, panel.sessionContext);
+  const run = NotebookActions.run(panel.content, panel.sessionContext);
+  // Stop in the chat also stops the cell Gee started, so the chat is not held by a cell that never ends.
+  let onStop: (() => void) | undefined;
+  const stopped = new Promise<'stopped'>(resolve => {
+    onStop = () => resolve('stopped');
+    stop?.addEventListener('abort', onStop);
+  });
+  const ok = await Promise.race([run, stopped]);
+  if (onStop) {
+    stop?.removeEventListener('abort', onStop);
+  }
+  if (ok === 'stopped') {
+    // The kernel may still be starting (it then has no session yet, or drops the
+    // interrupt), so the interrupt is sent now and again each time the kernel
+    // reports it is busy, until this run has ended.
+    const session = panel.sessionContext;
+    const interrupt = () => {
+      const kernel = session.session?.kernel;
+      if (kernel && !kernel.isDisposed) {
+        void kernel.interrupt().catch(() => undefined);
+      }
+    };
+    const again = () => {
+      if (session.kernelDisplayStatus === 'busy') {
+        interrupt();
+      }
+    };
+    session.statusChanged.connect(again);
+    void run.catch(() => undefined).then(() => session.statusChanged.disconnect(again));
+    interrupt();
+    return fail(`The learner stopped Gee while cell ${at + 1} was running; the cell was interrupted.`);
+  }
   const output = outputOf(cell);
   return {
     content:
@@ -380,6 +423,21 @@ export async function createNotebook(
   } catch (error) {
     return fail(`Could not save "${path}": ${(error as Error)?.message ?? 'unknown error'}`);
   }
-  void app.commands.execute('docmanager:open', { path });
-  return { content: `Created and opened "${path}" with ${cells.length} cell(s).` };
+  let opened: NotebookPanel | undefined;
+  try {
+    const widget = await app.commands.execute('docmanager:open', { path });
+    if (widget instanceof NotebookPanel) {
+      await widget.context.ready;
+      opened = widget;
+    }
+  } catch {
+    // Saved but not shown: the learner can open it from the file list.
+  }
+  return {
+    content: opened
+      ? `Created and opened "${path}" with ${cells.length} cell(s). It is now the open notebook: ` +
+        'get_notebook and the cell tools act on it from here on.'
+      : `Created "${path}" with ${cells.length} cell(s). It could not be opened, so the tools still act on the earlier notebook.`,
+    opened
+  };
 }

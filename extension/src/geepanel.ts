@@ -41,6 +41,47 @@ const ICON_NEW = svg('<path d="M12 5v14M5 12h14"/>');
 const ICON_CLOSE = svg('<path d="M6 6l12 12M18 6L6 18"/>', 12);
 
 // ---------------------------------------------------------------------------
+// Replies never fetch anything by themselves
+
+const data_image = /^data:image\//i;
+
+/**
+ * Reply HTML with nothing left that the browser would fetch without a click.
+ *
+ * A reply is written by an AI that has read the learner's notebook, files and
+ * variables, and text in those can tell it what to write. An image address is
+ * requested the moment it is drawn, so `![](https://somewhere/?what-it-read)`
+ * would send that data off with no one pressing anything. Images that are not
+ * embedded become their caption; players and frames are taken out.
+ */
+export function withoutRemoteMedia(html: string): string {
+  // A parsed document that is not on the page loads nothing.
+  const doc = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html');
+  const body = doc.body;
+  for (const node of Array.from(
+    body.querySelectorAll('img, picture, video, audio, source, track, iframe, embed, object, link, svg image')
+  )) {
+    if (node.tagName === 'IMG') {
+      if (data_image.test(node.getAttribute('src') ?? '') && !node.hasAttribute('srcset')) {
+        continue;
+      }
+      const alt = node.getAttribute('alt')?.trim();
+      node.replaceWith(doc.createTextNode(alt ? `[image: ${alt}]` : '[image]'));
+    } else {
+      node.remove();
+    }
+  }
+  for (const node of Array.from(body.querySelectorAll('[style], [background], [poster]'))) {
+    if (/url\s*\(/i.test(node.getAttribute('style') ?? '')) {
+      node.removeAttribute('style');
+    }
+    node.removeAttribute('background');
+    node.removeAttribute('poster');
+  }
+  return body.innerHTML;
+}
+
+// ---------------------------------------------------------------------------
 // Red and green lines
 
 /** Draw a diff into `host`: removed lines red, added lines green, long same stretches folded. */

@@ -14,14 +14,16 @@ Where the service lives: the `KOOLGEE_GEE_URL` environment variable, else
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from jupyter_server.base.handlers import APIHandler
 from jupyter_server.utils import url_path_join
 from tornado import web
-from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
 # The public Gee service, once there is one (for example "https://gee.koolgee.com").
 DEFAULT_SERVICE_URL = ""
@@ -74,34 +76,56 @@ def forget_token() -> None:
 OFFLINE = {"code": "offline", "message": "Could not reach Ask Gee. Check your internet connection."}
 
 
+SERVICE_ERROR = {"code": "service_error", "message": "Ask Gee had a problem. Try again in a moment."}
+
+
+def open_url(method: str, url: str, headers: dict, body: bytes | None, timeout: float):
+    """Open one request to the Gee service and return its response, whatever the status. Blocks.
+
+    urllib, like koolGee's update check: it goes through the computer's web proxy
+    (HTTPS_PROXY, the system proxy setting) and trusts the certificates the system
+    trusts, so Ask Gee works on school and company networks too.
+    """
+    request = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        return urllib.request.urlopen(request, timeout=timeout)  # noqa: S310 - the owner's own service
+    except urllib.error.HTTPError as refused:
+        # A refusal (401, 402, ...) is an answer too; it reads like any response.
+        return refused
+
+
+def in_thread(function, *args):
+    return asyncio.get_running_loop().run_in_executor(None, function, *args)
+
+
+# The most of a JSON answer that is read.
+MAX_ANSWER = 1_000_000
+
+
 async def call(method: str, path: str, body: dict | None = None, token: str = "") -> tuple[int, dict]:
     """One JSON request to the service: (status, body). Status 0 means it could not be reached."""
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    request = HTTPRequest(
-        service_url() + path,
-        method=method,
-        headers=headers,
-        body=json.dumps(body or {}) if method == "POST" else None,
-        connect_timeout=10,
-        request_timeout=30,
-    )
+    sent = json.dumps(body or {}).encode() if method == "POST" else None
+
+    def fetch() -> tuple[int, bytes]:
+        with open_url(method, service_url() + path, headers, sent, 30) as response:
+            return response.status, response.read(MAX_ANSWER)
+
     try:
-        response = await AsyncHTTPClient().fetch(request, raise_error=False)
-    except Exception:  # noqa: BLE001 - DNS, refused connection, timeout: all "offline"
-        return 0, {"error": OFFLINE}
-    if response.code == 599:
+        status, answer = await in_thread(fetch)
+    except Exception:  # noqa: BLE001 - DNS, refused connection, timeout, proxy trouble: all "offline"
         return 0, {"error": OFFLINE}
     try:
-        data = json.loads(response.body or b"{}")
+        data = json.loads(answer or b"{}")
     except ValueError:
         data = {}
     if not isinstance(data, dict):
         data = {}
-    if response.code >= 400 and "error" not in data:
-        data = {"error": {"code": "service_error", "message": "Ask Gee had a problem. Try again in a moment."}}
-    return response.code, data
+    if status >= 400 and "error" not in data:
+        data = {"error": SERVICE_ERROR}
+    return status, data
 
 
 class GeeHandler(APIHandler):
@@ -169,10 +193,6 @@ class LogoutHandler(GeeHandler):
         self.reply(200, {"configured": bool(service_url()), "signedIn": False})
 
 
-class _Gone(Exception):
-    """The page stopped listening; stop reading the reply too."""
-
-
 class ChatHandler(GeeHandler):
     closed = False
 
@@ -185,62 +205,68 @@ class ChatHandler(GeeHandler):
         if not service_url() or not token:
             return self.reply(401, {"error": {"code": "signed_out", "message": "Please sign in to Ask Gee."}})
 
-        state = {"status": 0}
-        refused: list[bytes] = []
-
-        def on_header(line: str) -> None:
-            if line.startswith("HTTP/"):
-                parts = line.split()
-                state["status"] = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
-
-        def on_chunk(chunk: bytes) -> None:
-            if self.closed:
-                # Raising ends the request to the service, so it stops writing (and charging).
-                raise _Gone()
-            if state["status"] != 200:
-                refused.append(chunk)
-                return
-            if not self._headers_written:
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+            # The reply is passed on byte for byte, so it must not arrive compressed.
+            "Accept-Encoding": "identity",
+        }
+        started = False
+        status, refused = 0, b""
+        response = None
+        try:
+            # The service sends a line every few seconds even while the AI is quiet,
+            # so two minutes with nothing means the connection is gone.
+            response = await in_thread(open_url, "POST", service_url() + "/v1/chat", headers, self.request.body, 120)
+            status = response.status
+            if status != 200:
+                refused = await in_thread(response.read, MAX_ANSWER)
+            else:
                 self.set_header("Content-Type", "text/event-stream")
                 self.set_header("Cache-Control", "no-cache")
-            self.write(chunk)
-            self.flush()
-
-        request = HTTPRequest(
-            service_url() + "/v1/chat",
-            method="POST",
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
-            body=self.request.body,
-            connect_timeout=15,
-            request_timeout=900,
-            header_callback=on_header,
-            streaming_callback=on_chunk,
-            decompress_response=False,
-        )
-        try:
-            response = await AsyncHTTPClient().fetch(request, raise_error=False)
-        except _Gone:
-            return
-        except Exception:  # noqa: BLE001
-            response = None
-        if self.closed:
-            return
-        if self._headers_written:
-            if response is None or response.code == 599:
+                while True:
+                    # read1: what has arrived so far, without waiting for a full block.
+                    chunk = await in_thread(response.read1, 16_384)
+                    if not chunk:
+                        break
+                    if self.closed:
+                        # Leaving ends the request to the service, so it stops writing (and charging).
+                        return
+                    started = True
+                    self.write(chunk)
+                    await self.flush()
+        except Exception:  # noqa: BLE001 - the service, the network, or the page going away
+            if self.closed:
+                return
+            if started:
                 # Cut off part-way: say so in the stream's own words.
                 self.write(b'data: {"type":"error","code":"offline","message":"The connection to Ask Gee was lost."}\n\n')
-            return self.finish()
-        if response is None or response.code == 599 or state["status"] == 0:
+                return self.finish(set_content_type="text/event-stream")
+            self.clear_header("Cache-Control")
             return self.reply(503, {"error": OFFLINE})
-        if state["status"] == 401:
+        finally:
+            if response is not None:
+                try:
+                    response.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        if self.closed:
+            return
+        if started:
+            return self.finish(set_content_type="text/event-stream")
+        if status == 200:
+            # A reply with nothing in it.
+            self.clear_header("Cache-Control")
+            return self.reply(502, {"error": SERVICE_ERROR})
+        if status == 401:
             forget_token()
         try:
-            data = json.loads(b"".join(refused) or b"{}")
+            data = json.loads(refused or b"{}")
         except ValueError:
             data = {}
         if not isinstance(data, dict) or "error" not in data:
-            data = {"error": {"code": "service_error", "message": "Ask Gee had a problem. Try again in a moment."}}
-        self.reply(state["status"], data)
+            data = {"error": SERVICE_ERROR}
+        self.reply(status, data)
 
 
 def gee_routes(base_url: str) -> list:

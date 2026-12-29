@@ -85,3 +85,156 @@ async def test_chat_needs_a_sign_in(jp_fetch, gee_home):
     with pytest.raises(HTTPClientError) as error:
         await jp_fetch("koolgee", "gee", "chat", method="POST", body="{}")
     assert error.value.code == 401
+
+
+# ---- the bridge to the service, with the service played by the test -----------
+
+
+class Answer:
+    """What `gee.open_url` gives back: a response that is read in pieces."""
+
+    def __init__(self, status, body=b"", pieces=None):
+        self.status = status
+        self.pieces = list(pieces) if pieces is not None else ([body] if body else [])
+        self.closed = False
+
+    def read(self, most=-1):
+        data, self.pieces = b"".join(self.pieces), []
+        return data
+
+    def read1(self, most=-1):
+        return self.pieces.pop(0) if self.pieces else b""
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+def play_service(monkeypatch, handler):
+    seen = []
+
+    def open_url(method, url, headers, body, timeout):
+        seen.append({"method": method, "url": url, "headers": headers, "body": body})
+        return handler()
+
+    monkeypatch.setattr(gee, "open_url", open_url)
+    return seen
+
+
+def down():
+    raise OSError("no route")
+
+
+async def test_sign_in_keeps_the_token_here(jp_fetch, gee_home, monkeypatch):
+    answer = json.dumps({"token": "secret", "user": {"email": "a@b.co"}}).encode()
+    seen = play_service(monkeypatch, lambda: Answer(200, answer))
+    response = await jp_fetch(
+        "koolgee", "gee", "login", method="POST", body=json.dumps({"email": "a@b.co", "password": "pw"})
+    )
+    assert json.loads(response.body) == {"configured": True, "signedIn": True, "user": {"email": "a@b.co"}}
+    assert gee.read_token() == "secret"
+    assert seen[0]["url"] == "https://gee.example.test/v1/login"
+    assert json.loads(seen[0]["body"]) == {"email": "a@b.co", "password": "pw"}
+
+
+async def test_a_refused_sign_in_is_passed_on(jp_fetch, gee_home, monkeypatch):
+    from tornado.httpclient import HTTPClientError
+
+    refusal = {"error": {"code": "bad_login", "message": "That email and password do not match."}}
+    play_service(monkeypatch, lambda: Answer(401, json.dumps(refusal).encode()))
+    with pytest.raises(HTTPClientError) as error:
+        await jp_fetch("koolgee", "gee", "login", method="POST", body="{}")
+    assert error.value.code == 401
+    assert json.loads(error.value.response.body) == refusal
+    assert gee.read_token() == ""
+
+
+async def test_status_when_the_service_cannot_be_reached(jp_fetch, gee_home, monkeypatch):
+    play_service(monkeypatch, down)
+    gee.write_token("t")
+    status = json.loads((await jp_fetch("koolgee", "gee", "status")).body)
+    assert status["signedIn"] is True and status["offline"] is True
+    assert gee.read_token() == "t"
+
+
+async def test_chat_passes_the_reply_on_as_it_is_written(jp_fetch, gee_home, monkeypatch):
+    pieces = [b": keep-alive\n\n", b'data: {"type":"text","text":"hi"}\n\n', b'data: {"type":"message"}\n\n']
+    answer = Answer(200, pieces=pieces)
+    seen = play_service(monkeypatch, lambda: answer)
+    gee.write_token("t")
+    response = await jp_fetch("koolgee", "gee", "chat", method="POST", body='{"model":"mock","messages":[]}')
+    assert response.body == b"".join(pieces)
+    assert response.headers["Content-Type"].startswith("text/event-stream")
+    assert seen[0]["headers"]["Authorization"] == "Bearer t"
+    assert seen[0]["headers"]["Accept-Encoding"] == "identity"
+    assert seen[0]["body"] == b'{"model":"mock","messages":[]}'
+    assert answer.closed
+
+
+async def test_a_reply_cut_off_part_way_says_so(jp_fetch, gee_home, monkeypatch):
+    class Breaks(Answer):
+        def read1(self, most=-1):
+            if not self.pieces:
+                raise OSError("connection reset")
+            return self.pieces.pop(0)
+
+    play_service(monkeypatch, lambda: Breaks(200, pieces=[b'data: {"type":"text","text":"hi"}\n\n']))
+    gee.write_token("t")
+    response = await jp_fetch("koolgee", "gee", "chat", method="POST", body="{}")
+    assert b'"type":"text"' in response.body
+    assert b'"code":"offline"' in response.body
+
+
+async def test_chat_passes_a_refusal_on_and_forgets_a_dead_sign_in(jp_fetch, gee_home, monkeypatch):
+    from tornado.httpclient import HTTPClientError
+
+    limit = {"error": {"code": "limit_reached", "message": "You have used this week's Ask Gee allowance."}}
+    play_service(monkeypatch, lambda: Answer(402, json.dumps(limit).encode()))
+    gee.write_token("t")
+    with pytest.raises(HTTPClientError) as error:
+        await jp_fetch("koolgee", "gee", "chat", method="POST", body="{}")
+    assert error.value.code == 402
+    assert json.loads(error.value.response.body) == limit
+    assert gee.read_token() == "t"
+
+    play_service(monkeypatch, lambda: Answer(401, b'{"error": {"code": "signed_out", "message": "x"}}'))
+    with pytest.raises(HTTPClientError) as error:
+        await jp_fetch("koolgee", "gee", "chat", method="POST", body="{}")
+    assert error.value.code == 401
+    assert gee.read_token() == ""
+
+
+async def test_chat_when_the_service_cannot_be_reached(jp_fetch, gee_home, monkeypatch):
+    from tornado.httpclient import HTTPClientError
+
+    play_service(monkeypatch, down)
+    gee.write_token("t")
+    with pytest.raises(HTTPClientError) as error:
+        await jp_fetch("koolgee", "gee", "chat", method="POST", body="{}")
+    assert error.value.code == 503
+    assert json.loads(error.value.response.body)["error"]["code"] == "offline"
+
+
+def test_requests_go_through_the_computers_proxy(monkeypatch):
+    import urllib.request
+
+    opened = {}
+
+    class Opener:
+        def open(self, request, data=None, timeout=None):
+            opened["url"] = request.full_url
+            opened["via"] = urllib.request.getproxies()
+            raise OSError("stop here")
+
+    # urlopen builds its opener from the proxy settings in force; koolGee must use urlopen.
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.test:3128")
+    monkeypatch.setattr(urllib.request, "_opener", Opener())
+    with pytest.raises(OSError):
+        gee.open_url("GET", "https://gee.example.test/v1/me", {}, None, 5)
+    assert opened["url"] == "https://gee.example.test/v1/me"
+    assert opened["via"].get("https") == "http://proxy.example.test:3128"
