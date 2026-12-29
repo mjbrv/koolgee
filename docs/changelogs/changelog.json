@@ -229,5 +229,16 @@
                            "description":  "Adds Ask Gee: a chat panel that explains, edits and writes notebook cells with red and green previews, backed by a hosted service with accounts, plans and weekly and monthly cost limits.",
                            "file":  "docs/changelogs/2026-12-24/1. ask-gee-ai-helper-2026-12-24-0038.md"
                        }
+                   ],
+    "2026-12-29":  [
+                       {
+                           "counter":  1,
+                           "time":  "10:51",
+                           "branch":  "ask-gee-review-fixes",
+                           "commit":  "8ea74d1",
+                           "summary":  "Ask Gee review fixes",
+                           "description":  "Fixes twelve problems a review found in Ask Gee: replies no longer load web images, the service limits request size and sign-up tries, Stop ends a running cell, and the local bridge honors web proxies.",
+                           "file":  "docs/changelogs/2026-12-29/1. ask-gee-review-fixes-2026-12-29-1051.md"
+                       }
                    ]
 }
