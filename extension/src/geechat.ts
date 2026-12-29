@@ -167,6 +167,34 @@ export function cellInFull(cell: ICellSnap, number: number, tag = 'cell'): strin
   return lines.join('\n');
 }
 
+/** The most one read_cells answer may be, however many cells were asked for. */
+export const MAX_CELLS_CHARS = 60_000;
+
+/** The cells asked for, in full, up to `MAX_CELLS_CHARS` in all; the rest are named as left out. */
+export function readCells(snap: INotebookSnap, ids: string[]): string {
+  const parts: string[] = [];
+  const left: string[] = [];
+  let used = 0;
+  for (const id of ids) {
+    const at = snap.cells.findIndex(c => c.id === id);
+    const part = at < 0 ? `(no cell with the id "${id}")` : cellInFull(snap.cells[at], at + 1);
+    if (left.length || (parts.length && used + part.length > MAX_CELLS_CHARS)) {
+      left.push(id);
+      continue;
+    }
+    parts.push(part);
+    used += part.length;
+  }
+  if (left.length) {
+    parts.push(
+      `(Left out to keep this answer short: ${left.length} cell(s) with the ids ${left
+        .map(id => `"${id}"`)
+        .join(', ')}. Call read_cells again for those.)`
+    );
+  }
+  return parts.join('\n') || '(no cells asked for)';
+}
+
 /** The list of cells, each cut short, within a budget for the whole list. */
 export function notebookOverview(nb: INotebookSnap): string {
   const lines = [`<notebook path="${attr(nb.path)}" cells="${nb.cells.length}">`];

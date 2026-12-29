@@ -196,3 +196,146 @@ test('the Gee button on a cell asks about that cell, not one right-clicked earli
   );
   await expect(page.locator('#kg-gee .kg-gee-about .kg-gee-chip-cell')).toHaveText(`Cell ${number}`);
 });
+
+test('a reply never fetches an image from the web', async ({ page }) => {
+  await page.route('**/koolgee/gee/status*', route => route.fulfill({ json: signedIn }));
+  const text =
+    'Here you go.\n\n![chart](https://images.example.test/a.png?d=secret)\n\n' +
+    '<img src="https://images.example.test/b.png?d=secret" alt="">\n\n' +
+    'See [the docs](https://docs.example.test/page).';
+  await page.route('**/koolgee/gee/chat*', route =>
+    route.fulfill({
+      status: 200,
+      contentType: 'text/event-stream',
+      body: stream([
+        { type: 'text', text },
+        { type: 'message', message: { role: 'assistant', content: [{ type: 'text', text }] }, stop: 'end', usage, allowance }
+      ])
+    })
+  );
+  const fetched: string[] = [];
+  page.on('request', request => {
+    if (request.url().includes('images.example.test')) {
+      fetched.push(request.url());
+    }
+  });
+  await open(page, 'plain.ipynb');
+  await page.locator('.kg-cb-gee').click();
+  const panel = page.locator('#kg-gee');
+  await panel.locator('.kg-gee-input').fill('show me a chart');
+  await panel.locator('.kg-gee-input').press('Enter');
+
+  const prose = panel.locator('.kg-gee-prose');
+  await expect(prose).toContainText('[image: chart]');
+  await expect(prose).toContainText('[image]');
+  await expect(prose.locator('img')).toHaveCount(0);
+  // A link is fine: it goes nowhere until it is clicked.
+  await expect(prose.locator('a[href="https://docs.example.test/page"]')).toHaveCount(1);
+  expect(fetched).toEqual([]);
+});
+
+/** Gee played step by step: `steps[n]` builds the n-th reply from the request it answers. */
+async function scriptGee(page: Page, steps: Array<(body: any) => any[]>): Promise<{ bodies: any[] }> {
+  const seen = { bodies: [] as any[] };
+  await page.route('**/koolgee/gee/status*', route => route.fulfill({ json: signedIn }));
+  await page.route('**/koolgee/gee/chat*', async route => {
+    const body = route.request().postDataJSON();
+    const content = steps[Math.min(seen.bodies.length, steps.length - 1)](body);
+    seen.bodies.push(body);
+    const calls = content.some(block => block.type === 'tool_use');
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/event-stream',
+      body: stream([
+        ...content.filter(block => block.type === 'text').map(block => ({ type: 'text', text: block.text })),
+        { type: 'message', message: { role: 'assistant', content }, stop: calls ? 'tool_use' : 'end', usage, allowance }
+      ])
+    });
+  });
+  return seen;
+}
+
+const lastResult = (body: any): string =>
+  body.messages[body.messages.length - 1].content.find((block: any) => block.type === 'tool_result')?.content ?? '';
+
+test('after Gee makes a notebook, its next changes go into that notebook', async ({ page }) => {
+  const name = `gee-made-${Date.now()}.ipynb`;
+  const seen = await scriptGee(page, [
+    () => [
+      {
+        type: 'tool_use',
+        id: 'call-1',
+        name: 'create_notebook',
+        input: { path: name, cells: [{ cell_type: 'markdown', source: '# Practice' }], summary: 'A start' }
+      }
+    ],
+    () => [
+      {
+        type: 'tool_use',
+        id: 'call-2',
+        name: 'add_cell',
+        input: { after_cell_id: '', cell_type: 'code', source: 'print(42)', summary: 'One more cell' }
+      }
+    ],
+    () => [{ type: 'text', text: 'All done.' }]
+  ]);
+  await open(page, 'plain.ipynb');
+  await page.locator('.kg-cb-gee').click();
+  const panel = page.locator('#kg-gee');
+  await panel.locator('.kg-gee-input').fill('write a new notebook');
+  await panel.locator('.kg-gee-input').press('Enter');
+
+  await panel.locator('.kg-gee-accept', { hasText: 'Create notebook' }).click();
+  await panel.locator('.kg-gee-accept', { hasText: 'Add cell' }).click();
+  await expect(panel).toContainText('All done.');
+
+  // Gee was told the new notebook is now the one its tools act on.
+  expect(lastResult(seen.bodies[1])).toContain('It is now the open notebook');
+  // The added cell is in the new notebook, not in the one that was open before.
+  const made = page.locator('.jp-NotebookPanel').filter({ hasText: 'Practice' });
+  await expect(made.locator('.jp-CodeCell .cm-content').first()).toHaveText('print(42)');
+  const before = page.locator('.jp-NotebookPanel').filter({ hasText: 'My own notes' });
+  await expect(before).toHaveCount(1);
+  await expect(before).not.toContainText('print(42)');
+});
+
+test('Stop ends a cell that Gee is running', async ({ page }) => {
+  const seen = await scriptGee(page, [
+    () => [
+      {
+        type: 'tool_use',
+        id: 'call-1',
+        name: 'add_cell',
+        input: { after_cell_id: '', cell_type: 'code', source: 'import time\nwhile True:\n    time.sleep(0.2)', summary: 'A cell that never ends' }
+      }
+    ],
+    body => [
+      {
+        type: 'tool_use',
+        id: 'call-2',
+        name: 'run_cell',
+        input: { cell_id: /id "([^"]+)"/.exec(lastResult(body))?.[1] ?? '' }
+      }
+    ],
+    () => [{ type: 'text', text: 'Never reached.' }]
+  ]);
+  await open(page, 'plain.ipynb');
+  await page.locator('.kg-cb-gee').click();
+  const panel = page.locator('#kg-gee');
+  await panel.locator('.kg-gee-input').fill('add a slow cell and run it');
+  await panel.locator('.kg-gee-input').press('Enter');
+
+  await panel.locator('.kg-gee-accept', { hasText: 'Add cell' }).click();
+  await panel.locator('.kg-gee-accept', { hasText: 'Run' }).click();
+  // The cell is running: its prompt shows the star.
+  const slow = page.locator('.jp-Notebook .jp-CodeCell').first();
+  await expect(slow.locator('.jp-InputArea-prompt')).toContainText('*', { timeout: 60_000 });
+
+  await panel.locator('.kg-gee-send').click();
+  await expect(panel).toContainText('Stopped.');
+  await expect(panel.locator('.kg-gee')).not.toHaveClass(/kg-gee-busy/);
+  // The kernel was interrupted, so the cell ends (koolGee shows that as "Stopped") instead of running on.
+  await expect(slow.locator('.kg-err')).toContainText('Stopped', { timeout: 30_000 });
+  await expect(slow.locator('.jp-InputArea-prompt')).not.toContainText('*');
+  expect(seen.bodies.length).toBe(2);
+});

@@ -96,9 +96,12 @@ def _tokens(usage: dict | None) -> Tokens:
         return Tokens()
     prompt = usage.get("prompt_tokens") or 0
     cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+    # Gemini leaves the model's thinking out of `completion_tokens` though it is billed
+    # as output; it shows only in the total. Whichever count is larger is charged.
+    output = max(usage.get("completion_tokens") or 0, (usage.get("total_tokens") or 0) - prompt)
     return Tokens(
         input=max(0, prompt - cached),
-        output=usage.get("completion_tokens") or 0,
+        output=output,
         cache_read=cached,
     )
 

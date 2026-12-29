@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import pytest
 from fastapi.testclient import TestClient
 
-from koolgee_service.app import BadRequest, clean_messages, create_app, with_beats
+from koolgee_service.app import BadRequest, address_key, clean_messages, create_app, with_beats
 from koolgee_service.auth import Throttle, check_password, hash_password
 from koolgee_service.config import ConfigError, parse
 from koolgee_service.providers.anthropic_provider import request_args, to_anthropic
@@ -365,7 +365,7 @@ def test_clean_messages():
         [user_text("a"), user_text("b")],
         good[:2],  # ends on the assistant
         [user_text("hi"), {"role": "assistant", "content": [call]}, user_text("no result")],
-        [user_text("hi"), {"role": "assistant", "content": [{**call, "name": "rm_rf"}]}, good[2]],
+        [user_text("hi"), {"role": "assistant", "content": [{**call, "name": "not a name!"}]}, good[2]],
         [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}],
     ):
         with pytest.raises(BadRequest):
@@ -510,3 +510,90 @@ def test_mock_edits_the_attached_cell():
     call = reply([user_text(text)])[1]
     assert call["name"] == "edit_cell" and call["input"]["cell_id"] == "c2"
     assert call["input"]["new_source"] == "# Tidied by Gee\nprint(1)\nprint(2)  # checked by Gee"
+
+
+# ---- found in review: odd input, size, addresses ----------------------------
+
+
+def test_a_call_to_a_tool_that_does_not_exist_can_be_sent_back():
+    # The app answers such a call with an error; the turn must not end the chat.
+    messages = [
+        user_text("hi"),
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "run_code", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "no such tool", "is_error": True}]},
+    ]
+    assert clean_messages(messages, 10_000)[1]["content"][0]["name"] == "run_code"
+    messages[1]["content"][0]["name"] = "not a name!"
+    with pytest.raises(BadRequest):
+        clean_messages(messages, 10_000)
+
+
+def test_a_body_that_is_too_large_is_refused_before_it_is_read(client):
+    huge = json.dumps({"email": "ada@example.com", "password": "x" * 50_000})
+    assert client.post("/v1/login", content=huge).status_code == 413
+    assert client.post("/v1/signup", content=huge).status_code == 413
+    headers = signup(client)
+    config = parse(CONFIG)
+    too_long = "x" * (4 * config.max_request_chars + 70_000)
+    response = client.post("/v1/chat", headers=headers, content=json.dumps({"model": "mock", "messages": too_long}))
+    assert response.status_code == 413
+    assert response.json()["error"]["code"] == "too_large"
+
+
+def test_a_signup_code_with_other_letters_works():
+    config = json.loads(json.dumps(CONFIG))
+    config["service"]["signup_code"] = "café-۲۰۲۶"
+    client = TestClient(create_app(parse(config)))
+    body = {"email": "ada@example.com", "password": "correct horse"}
+    assert client.post("/v1/signup", json={**body, "code": "cafe"}).json()["error"]["code"] == "bad_code"
+    assert client.post("/v1/signup", json={**body, "code": "naïve"}).json()["error"]["code"] == "bad_code"
+    assert client.post("/v1/signup", json={**body, "code": " café-۲۰۲۶ "}).status_code == 200
+
+
+def test_ipv6_callers_are_counted_by_their_network():
+    assert address_key("203.0.113.9") == "203.0.113.9"
+    assert address_key("2001:db8:1:2:aaaa::1") == address_key("2001:db8:1:2:bbbb::2") == "2001:db8:1:2::/64"
+    assert address_key("2001:db8:1:3::1") != address_key("2001:db8:1:2::1")
+    assert address_key("::ffff:203.0.113.9") == "203.0.113.9"
+    assert address_key("testclient") == "testclient"
+
+    config = json.loads(json.dumps(CONFIG))
+    config["service"].update(signups_per_ip_per_day=2, proxies_in_front=1)
+    client = TestClient(create_app(parse(config)))
+    codes = [
+        client.post(
+            "/v1/signup",
+            json={"email": f"user{n}@example.com", "password": "correct horse"},
+            headers={"X-Forwarded-For": f"2001:db8:1:2::{n + 1}"},
+        ).status_code
+        for n in range(3)
+    ]
+    assert codes == [200, 200, 429]
+
+
+def test_signup_tries_are_throttled_even_when_no_account_is_made(client):
+    signup(client)
+    accounts = client.app.state.accounts
+    accounts.signup_throttle.limit = 3
+    body = {"email": "ada@example.com", "password": "correct horse"}
+    codes = [client.post("/v1/signup", json=body).status_code for _ in range(4)]
+    assert codes == [409, 409, 429, 429]
+
+
+def test_a_very_long_password_is_not_hashed(client, monkeypatch):
+    signup(client)
+    from koolgee_service import auth
+
+    monkeypatch.setattr(auth, "check_password", lambda *_: pytest.fail("hashed"))
+    response = client.post("/v1/login", json={"email": "ada@example.com", "password": "x" * 5000})
+    assert response.status_code == 401
+
+
+def test_gemini_thinking_is_charged_as_output():
+    from koolgee_service.providers.openai_compat import _tokens
+
+    # Gemini: the thinking is in the total only.
+    assert _tokens({"prompt_tokens": 1000, "completion_tokens": 100, "total_tokens": 4100}).output == 3100
+    # OpenAI: completion_tokens already has it.
+    assert _tokens({"prompt_tokens": 1000, "completion_tokens": 900, "total_tokens": 1900}).output == 900
+    assert _tokens({"prompt_tokens": 10, "completion_tokens": 5}).output == 5

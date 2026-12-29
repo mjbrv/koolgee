@@ -13,12 +13,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import json
 import logging
+import re
 from collections import Counter
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import __version__
@@ -33,10 +36,52 @@ log = logging.getLogger("koolgee_service")
 
 MAX_MESSAGES = 400
 MAX_BLOCKS = 64
+# The most a sign-up or sign-in request may be, in bytes.
+MAX_ACCOUNT_BODY = 16_384
+# A tool name as any of the AI services may write one. A model can ask for a tool that
+# does not exist; the app answers that call with an error, and the turn must still be
+# accepted when it comes back in the chat.
+TOOL_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
 class BadRequest(Exception):
     pass
+
+
+class TooLarge(Exception):
+    pass
+
+
+def address_key(ip: str) -> str:
+    """What one caller is counted under: an IPv4 address, or the /64 an IPv6 address is in.
+
+    One home or phone connection has a whole /64 of IPv6 addresses to pick from, so
+    counting each address by itself would limit nothing.
+    """
+    try:
+        address = ipaddress.ip_address(ip.strip())
+    except ValueError:
+        return ip.strip()[:64]
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped:
+            return str(address.ipv4_mapped)
+        return str(ipaddress.ip_network((address, 64), strict=False).network_address) + "/64"
+    return str(address)
+
+
+async def read_body(request: Request, limit: int) -> bytes:
+    """The request's body, refused as soon as it is known to be over `limit` bytes."""
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > limit:
+        raise TooLarge()
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > limit:
+            raise TooLarge()
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def clean_messages(messages: Any, max_chars: int) -> list[dict]:
@@ -66,7 +111,8 @@ def clean_messages(messages: Any, max_chars: int) -> list[dict]:
                 kind == "tool_use"
                 and role == "assistant"
                 and isinstance(block.get("id"), str)
-                and block.get("name") in TOOL_NAMES
+                and isinstance(block.get("name"), str)
+                and (block["name"] in TOOL_NAMES or TOOL_NAME.match(block["name"]))
                 and isinstance(block.get("input"), dict)
             ):
                 kept.append({"type": "tool_use", "id": block["id"], "name": block["name"], "input": block["input"]})
@@ -190,8 +236,8 @@ def create_app(
         if hops > 0:
             chain = [part.strip() for part in request.headers.get("x-forwarded-for", "").split(",") if part.strip()]
             if len(chain) >= hops:
-                return chain[-hops]
-        return request.client.host if request.client else ""
+                return address_key(chain[-hops])
+        return address_key(request.client.host) if request.client else ""
 
     def token_of(request: Request) -> str:
         header = request.headers.get("authorization", "")
@@ -216,9 +262,16 @@ def create_app(
             "upgrade_url": settings.upgrade_url,
         }
 
-    async def body_of(request: Request) -> dict:
+    @app.exception_handler(TooLarge)
+    async def _too_large(_: Request, __: TooLarge):
+        return fail(413, "too_large", "That request is too large.")
+
+    # A chat is at most `max_request_chars` characters of JSON; allow for the rest of the body.
+    max_chat_body = 4 * settings.max_request_chars + 65_536
+
+    async def body_of(request: Request, limit: int = MAX_ACCOUNT_BODY) -> dict:
         try:
-            data = await request.json()
+            data = json.loads(await read_body(request, limit))
         except ValueError:
             data = None
         if not isinstance(data, dict):
@@ -236,15 +289,23 @@ def create_app(
     @app.post("/v1/signup")
     async def signup(request: Request):
         data = await body_of(request)
-        user = accounts.signup(
-            text(data, "email"), text(data, "password"), text(data, "name"), text(data, "code"), client_ip(request)
+        # In a thread: hashing a password takes long enough to hold up every reply being written.
+        user = await run_in_threadpool(
+            accounts.signup,
+            text(data, "email"),
+            text(data, "password"),
+            text(data, "name"),
+            text(data, "code"),
+            client_ip(request),
         )
         return {"token": accounts.new_token(user["id"]), **account(user)}
 
     @app.post("/v1/login")
     async def login(request: Request):
         data = await body_of(request)
-        user = accounts.login(text(data, "email"), text(data, "password"), client_ip(request))
+        user = await run_in_threadpool(
+            accounts.login, text(data, "email"), text(data, "password"), client_ip(request)
+        )
         return {"token": accounts.new_token(user["id"]), **account(user)}
 
     @app.post("/v1/logout")
@@ -261,7 +322,7 @@ def create_app(
         user = signed_in(request)
         if user["blocked"]:
             return fail(403, "blocked", "This account has been paused. Contact the course team.")
-        data = await body_of(request)
+        data = await body_of(request, max_chat_body)
         plan = settings.plan(user["plan"])
         model = next((m for m in settings.models_for(plan) if m.key == data.get("model")), None)
         if not model:

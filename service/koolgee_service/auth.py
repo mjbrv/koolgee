@@ -102,6 +102,8 @@ class Accounts:
         self.pair_throttle = Throttle(limit=8, window=15 * 60)
         self.ip_throttle = Throttle(limit=30, window=15 * 60)
         self.email_throttle = Throttle(limit=50, window=15 * 60)
+        # Every sign-up try that gets as far as hashing a password, whether or not it makes an account.
+        self.signup_throttle = Throttle(limit=60, window=15 * 60)
         # Checked against when there is no such account, so both cases take as long.
         self._no_account = hash_password(secrets.token_urlsafe(16))
 
@@ -111,13 +113,18 @@ class Accounts:
         s = self.settings
         if not s.open_signup:
             raise AuthError("signup_closed", "Sign-up is closed at the moment.", 403)
-        if s.signup_code and not hmac.compare_digest(code.strip(), s.signup_code):
+        # As bytes: comparing text fails outright on any letter outside plain ASCII.
+        if s.signup_code and not hmac.compare_digest(code.strip().encode(), s.signup_code.encode()):
             raise AuthError("bad_code", "That sign-up code is not right.", 403)
         email = email.strip().lower()
         if not EMAIL.match(email):
             raise AuthError("bad_email", "That does not look like an email address.")
         if not (MIN_PASSWORD <= len(password) <= MAX_PASSWORD):
             raise AuthError("weak_password", f"Use a password of at least {MIN_PASSWORD} characters.")
+        if ip:
+            if self.signup_throttle.blocked(ip):
+                raise AuthError("too_many_tries", "Too many tries. Wait a few minutes and try again.", 429)
+            self.signup_throttle.hit(ip)
         with self.engine.begin() as db:
             if ip and s.signups_per_ip_per_day > 0:
                 since = now() - timedelta(days=1)
@@ -163,7 +170,8 @@ class Accounts:
         with self.engine.connect() as db:
             row = db.execute(select(users).where(users.c.email == email)).mappings().first()
         stored = row["password_hash"] if row else self._no_account
-        if not check_password(password, stored) or not row:
+        # No account has a longer password, so a longer one is not worth hashing.
+        if len(password) > MAX_PASSWORD or not check_password(password, stored) or not row:
             self.pair_throttle.hit(pair)
             self.email_throttle.hit(email)
             if ip:

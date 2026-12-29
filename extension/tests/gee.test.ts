@@ -6,10 +6,12 @@ import {
   IAllowance,
   IMessage,
   inputProblem,
+  MAX_CELLS_CHARS,
   meter,
   notebookOverview,
   OVERVIEW_CELL_CHARS,
   parseEvents,
+  readCells,
   resetLabel,
   safePath,
   toolLabel,
@@ -238,5 +240,33 @@ describe('allowance meter', () => {
   test('reset wording', () => {
     expect(resetLabel('2026-12-23T20:00:00Z', now)).toBe('resets in less than a day');
     expect(resetLabel('nonsense', now)).toBe('');
+  });
+});
+
+describe('readCells', () => {
+  const snap = {
+    path: 'big.ipynb',
+    cells: Array.from({ length: 10 }, (_, at) => ({ id: `c${at}`, type: 'code', source: 'x'.repeat(15_000) }))
+  };
+
+  test('a few cells come back in full', () => {
+    const text = readCells(snap, ['c0', 'nope']);
+    expect(text).toContain('id="c0"');
+    expect(text).toContain('(no cell with the id "nope")');
+    expect(text).not.toContain('Left out');
+  });
+
+  test('many large cells stop at the limit and the rest are named', () => {
+    const text = readCells(snap, snap.cells.map(c => c.id));
+    expect(text.length).toBeLessThan(MAX_CELLS_CHARS + 2000);
+    expect(text).toContain('id="c2"');
+    expect(text).not.toContain('id="c5"');
+    expect(text).toContain('Left out to keep this answer short: 7 cell(s)');
+    expect(text).toContain('"c9"');
+  });
+
+  test('one cell alone is never left out', () => {
+    expect(readCells(snap, ['c3'])).toContain('id="c3"');
+    expect(readCells(snap, [])).toBe('(no cells asked for)');
   });
 });
