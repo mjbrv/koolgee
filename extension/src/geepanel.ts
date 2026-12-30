@@ -4,7 +4,7 @@
  * shows and what each button does.
  */
 import { IDiffGap, IDiffLine, diffStats, foldDiff, statsLabel } from './geediff';
-import { IAllowance, IGeeStatus, meter } from './geechat';
+import { IAllowance, IChatSummary, IGeeStatus, meter, TranscriptItem, whenLabel } from './geechat';
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -39,6 +39,8 @@ const ICON_SEND = svg('<path d="M5 12h13M13 6l6 6-6 6"/>');
 const ICON_STOP = svg('<rect x="7" y="7" width="10" height="10" rx="1.5"/>');
 const ICON_NEW = svg('<path d="M12 5v14M5 12h14"/>');
 const ICON_CLOSE = svg('<path d="M6 6l12 12M18 6L6 18"/>', 12);
+const ICON_PAST = svg('<path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1L3.5 8.4"/><path d="M3.5 3.6v4.8h4.8"/><path d="M12 7.5V12l3 2"/>');
+const ICON_TRASH = svg('<path d="M4 7h16M10 11v6M14 11v6M6 7l1 12h10l1-12M9 7V4h6v3"/>', 14);
 
 // ---------------------------------------------------------------------------
 // Replies never fetch anything by themselves
@@ -238,6 +240,12 @@ export interface IGeeActions {
   refresh(): void;
   /** Turn Markdown into the reply shown in `host`. */
   renderMarkdown(host: HTMLElement, text: string): void;
+  /** The chats saved on this computer, newest first; null when they could not be read. */
+  listChats(): Promise<IChatSummary[] | null>;
+  /** Show a saved chat in place of the current one. Resolves to false when it could not be opened. */
+  openChat(id: string): Promise<boolean>;
+  /** Delete a saved chat; resolves to the list that is left, or null when it did not work. */
+  deleteChat(id: string): Promise<IChatSummary[] | null>;
 }
 
 /** One reply from Gee as it is written. */
@@ -269,7 +277,13 @@ export class GeeView {
     this.fresh.innerHTML = ICON_NEW;
     this.fresh.title = 'New chat';
     this.fresh.setAttribute('aria-label', 'New chat');
-    head.append(title, this.model, this.fresh);
+    this.past = button('kg-gee-icon-button kg-gee-past-button', '', () => this.showPast(!this.pastOpen));
+    this.past.innerHTML = ICON_PAST;
+    this.past.title = 'Past chats';
+    this.past.setAttribute('aria-label', 'Past chats');
+    this.past.setAttribute('aria-pressed', 'false');
+    head.append(title, this.model, this.past, this.fresh);
+    this.pastBox = el('div', 'kg-gee-past');
 
     this.body = el('div', 'kg-gee-body');
     this.log = el('div', 'kg-gee-log');
@@ -309,6 +323,10 @@ export class GeeView {
     this.account.replaceChildren();
     this.model.hidden = true;
     this.fresh.hidden = true;
+    this.past.hidden = true;
+    if (!status?.signedIn) {
+      this.showPast(false);
+    }
     if (!status) {
       this.body.replaceChildren(el('p', 'kg-gee-empty', 'One moment…'));
       return;
@@ -333,9 +351,10 @@ export class GeeView {
     // Signed in: the chat.
     if (this.log.parentElement !== this.body) {
       const form = this.input.parentElement!;
-      this.body.replaceChildren(this.log, this.about, form, this.foot);
+      this.body.replaceChildren(this.log, this.pastBox, this.about, form, this.foot);
     }
     this.fresh.hidden = false;
+    this.past.hidden = false;
     const models = status.models ?? [];
     this.model.replaceChildren(
       ...models.map(m => {
@@ -422,8 +441,149 @@ export class GeeView {
   // ---- the conversation ---------------------------------------------------
 
   clear(): void {
+    this.showPast(false);
     this.log.replaceChildren();
     this.welcome();
+  }
+
+  /** Which saved chat is the one on screen (marked in the list). */
+  setCurrentChat(id: string): void {
+    this.currentChat = id;
+  }
+
+  /** Draw a saved chat again, as it looked when it was saved. */
+  restore(items: ReadonlyArray<TranscriptItem>): void {
+    this.showPast(false);
+    this.log.replaceChildren();
+    let reply: IReplyView | null = null;
+    const end = () => {
+      reply?.done();
+      reply = null;
+    };
+    for (const item of items) {
+      if (item.kind === 'user') {
+        end();
+        this.addUser(item.text, item.cell ?? null);
+      } else if (item.kind === 'notice') {
+        end();
+        this.addNotice(item.level, item.text);
+      } else {
+        reply ??= this.startReply();
+        if (item.kind === 'text') {
+          reply.text(item.text);
+        } else if (item.kind === 'note') {
+          reply.note(item.text);
+        } else {
+          // The change was decided back then; the card is the record of it.
+          const proposal = new Proposal({
+            title: item.title,
+            summary: item.summary,
+            plain: item.plain,
+            lines: item.lines,
+            acceptLabel: '',
+            rejectLabel: ''
+          });
+          proposal.settle(item.answer ?? 'cancel');
+          reply.proposal(proposal);
+        }
+      }
+    }
+    end();
+    if (!this.log.childElementCount) {
+      this.welcome();
+    }
+    this.toEnd(true);
+  }
+
+  // ---- past chats ---------------------------------------------------------
+
+  /** Show the list of saved chats in place of the chat, or go back to the chat. */
+  showPast(open: boolean): void {
+    if (open === this.pastOpen) {
+      return;
+    }
+    this.pastOpen = open;
+    this.node.classList.toggle('kg-gee-past-open', open);
+    this.past.setAttribute('aria-pressed', String(open));
+    this.past.title = open ? 'Back to the chat' : 'Past chats';
+    if (!open) {
+      this.pastBox.replaceChildren();
+      return;
+    }
+    this.drawPast('loading');
+    void this.actions.listChats().then(chats => {
+      if (this.pastOpen) {
+        this.drawPast(chats);
+      }
+    });
+  }
+
+  private drawPast(chats: IChatSummary[] | null | 'loading', problem?: string): void {
+    const head = el('div', 'kg-gee-past-head');
+    head.append(
+      el('span', 'kg-gee-past-title', 'Past chats'),
+      button('kg-gee-link', 'Back to chat', () => this.showPast(false))
+    );
+    const list = el('div', 'kg-gee-past-list');
+    if (problem) {
+      const line = el('p', 'kg-gee-problem', problem);
+      line.setAttribute('role', 'alert');
+      list.append(line);
+    }
+    if (chats === 'loading') {
+      list.append(el('p', 'kg-gee-past-empty', 'One moment\u2026'));
+    } else if (!chats) {
+      list.append(el('p', 'kg-gee-past-empty', 'Your past chats could not be read.'));
+    } else if (!chats.length) {
+      list.append(el('p', 'kg-gee-past-empty', 'No past chats yet. Each chat is saved when Gee finishes a reply.'));
+    } else {
+      for (const chat of chats) {
+        list.append(this.pastRow(chat, chats));
+      }
+    }
+    this.pastBox.replaceChildren(
+      head,
+      list,
+      el('p', 'kg-gee-past-where', 'Chats are saved on this computer only.')
+    );
+  }
+
+  private pastRow(chat: IChatSummary, chats: IChatSummary[]): HTMLElement {
+    const row = el('div', 'kg-gee-past-row');
+    const current = chat.id === this.currentChat;
+    row.classList.toggle('kg-gee-past-current', current);
+    const open = button('kg-gee-past-open-chat', '', () => {
+      open.disabled = true;
+      void this.actions.openChat(chat.id).then(ok => {
+        if (!ok && this.pastOpen) {
+          this.drawPast(chats, 'That chat could not be opened.');
+        }
+      });
+    });
+    const when = whenLabel(chat.updated);
+    const about = [chat.notebook, current ? 'Open now' : when].filter(Boolean).join(' \u00B7 ');
+    open.append(el('span', 'kg-gee-past-name', chat.title), el('span', 'kg-gee-past-about', about));
+    const drop = button('kg-gee-icon-button kg-gee-past-delete', '', () => {
+      // Deleting cannot be undone, so it takes a second press.
+      const ask = el('div', 'kg-gee-past-row kg-gee-past-confirm');
+      const yes = button('kg-gee-reject kg-gee-past-yes', 'Delete', () => {
+        yes.disabled = true;
+        void this.actions.deleteChat(chat.id).then(left => {
+          if (this.pastOpen) {
+            this.drawPast(left ?? chats, left ? undefined : 'That chat could not be deleted.');
+          }
+        });
+      });
+      const no = button('kg-gee-link', 'Keep', () => ask.replaceWith(row));
+      ask.append(el('span', 'kg-gee-past-question', `Delete \u201C${chat.title}\u201D?`), yes, no);
+      row.replaceWith(ask);
+      no.focus();
+    });
+    drop.innerHTML = ICON_TRASH;
+    drop.title = 'Delete this chat';
+    drop.setAttribute('aria-label', `Delete chat: ${chat.title}`);
+    row.append(open, drop);
+    return row;
   }
 
   addUser(text: string, cell: string | null): void {
@@ -648,4 +808,8 @@ export class GeeView {
   private readonly account: HTMLElement;
   private readonly model: HTMLSelectElement;
   private readonly fresh: HTMLButtonElement;
+  private readonly past: HTMLButtonElement;
+  private readonly pastBox: HTMLElement;
+  private pastOpen = false;
+  private currentChat = '';
 }

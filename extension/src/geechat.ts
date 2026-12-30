@@ -5,6 +5,7 @@
  *
  * The message shapes match `service/koolgee_service/providers/__init__.py`.
  */
+import { IDiffLine } from './geediff';
 
 export interface ITextBlock {
   type: 'text';
@@ -456,4 +457,167 @@ export function targetCellId(name: string, input: Record<string, unknown>): stri
     return '';
   }
   return name === 'add_cell' && /^\s*(""|'')?\s*$/.test(id) ? '' : id;
+}
+
+// ---------------------------------------------------------------------------
+// Past chats: saved on the learner's computer (distribution/koolgee/geechats.py)
+
+/** One thing the chat showed, in order: enough to draw the chat again later. */
+export type TranscriptItem =
+  | { kind: 'user'; text: string; cell?: string }
+  | { kind: 'text'; text: string }
+  | { kind: 'note'; text: string }
+  | { kind: 'notice'; level: 'info' | 'error' | 'limit'; text: string }
+  | {
+      kind: 'proposal';
+      title: string;
+      summary?: string;
+      plain?: boolean;
+      lines: IDiffLine[];
+      /** Missing while the learner has not decided. */
+      answer?: 'accept' | 'reject' | 'cancel';
+    };
+
+export interface IChatSummary {
+  id: string;
+  title: string;
+  /** The notebook the chat was about, by name; may be empty. */
+  notebook: string;
+  created: string;
+  updated: string;
+}
+
+export const CHAT_TITLE_CHARS = 60;
+
+/** A chat is named after its first question. */
+export function chatTitle(transcript: ReadonlyArray<TranscriptItem>): string {
+  const first = transcript.find(item => item.kind === 'user');
+  const words = (first?.text ?? '').replace(/\s+/g, ' ').trim();
+  if (!words) {
+    return 'Chat';
+  }
+  return words.length > CHAT_TITLE_CHARS ? `${words.slice(0, CHAT_TITLE_CHARS - 1).trimEnd()}\u2026` : words;
+}
+
+const isText = (value: unknown): value is string => typeof value === 'string';
+
+function cleanLine(value: unknown): IDiffLine | null {
+  const line = value as Partial<IDiffLine> | null;
+  if (!line || typeof line !== 'object' || !isText(line.text)) {
+    return null;
+  }
+  if (line.kind !== 'add' && line.kind !== 'del' && line.kind !== 'same') {
+    return null;
+  }
+  return {
+    kind: line.kind,
+    text: line.text,
+    ...(typeof line.oldNo === 'number' ? { oldNo: line.oldNo } : {}),
+    ...(typeof line.newNo === 'number' ? { newNo: line.newNo } : {})
+  };
+}
+
+/**
+ * What a saved chat showed, with anything that is not a known item left out.
+ * The file is on the learner's disk and may have been edited or damaged.
+ */
+export function cleanTranscript(value: unknown): TranscriptItem[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  const items: TranscriptItem[] = [];
+  for (const raw of value) {
+    const item = raw as Record<string, unknown> | null;
+    if (!item || typeof item !== 'object') {
+      continue;
+    }
+    switch (item.kind) {
+      case 'user':
+        if (isText(item.text)) {
+          items.push({ kind: 'user', text: item.text, ...(isText(item.cell) ? { cell: item.cell } : {}) });
+        }
+        break;
+      case 'text':
+      case 'note':
+        if (isText(item.text)) {
+          items.push({ kind: item.kind, text: item.text });
+        }
+        break;
+      case 'notice':
+        if (isText(item.text)) {
+          const level = item.level === 'error' || item.level === 'limit' ? item.level : 'info';
+          items.push({ kind: 'notice', level, text: item.text });
+        }
+        break;
+      case 'proposal':
+        if (isText(item.title) && Array.isArray(item.lines)) {
+          const answer = item.answer;
+          items.push({
+            kind: 'proposal',
+            title: item.title,
+            ...(isText(item.summary) ? { summary: item.summary } : {}),
+            ...(item.plain === true ? { plain: true } : {}),
+            lines: item.lines.map(cleanLine).filter((line): line is IDiffLine => line !== null),
+            ...(answer === 'accept' || answer === 'reject' || answer === 'cancel' ? { answer } : {})
+          });
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return items;
+}
+
+/** A saved chat's messages, or null when they are not messages at all. */
+export function cleanMessages(value: unknown): IMessage[] | null {
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  const ok = value.every(
+    message =>
+      message &&
+      typeof message === 'object' &&
+      (message.role === 'user' || message.role === 'assistant') &&
+      Array.isArray(message.content) &&
+      message.content.every((block: unknown) => block && typeof block === 'object')
+  );
+  return ok ? (value as IMessage[]) : null;
+}
+
+/** "Just now", "5 min ago", "3 h ago", "Yesterday", then the date. */
+export function whenLabel(iso: string, now = new Date()): string {
+  const then = new Date(iso);
+  const minutes = Math.floor((now.getTime() - then.getTime()) / 60_000);
+  if (Number.isNaN(minutes)) {
+    return '';
+  }
+  if (minutes < 1) {
+    return 'Just now';
+  }
+  if (minutes < 60) {
+    return `${minutes} min ago`;
+  }
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (then.getTime() >= startOfToday) {
+    return `${Math.floor(minutes / 60)} h ago`;
+  }
+  if (then.getTime() >= startOfToday - 86_400_000) {
+    return 'Yesterday';
+  }
+  return then.toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    ...(then.getFullYear() !== now.getFullYear() ? { year: 'numeric' } : {})
+  });
+}
+
+/** A new chat's id: letters, digits and dashes, as the server asks. */
+export function newChatId(random: () => number = Math.random): string {
+  const letters = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  let id = '';
+  for (let n = 0; n < 20; n++) {
+    id += letters[Math.floor(random() * letters.length)];
+  }
+  return `chat-${id}`;
 }

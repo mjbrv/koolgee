@@ -339,3 +339,128 @@ test('Stop ends a cell that Gee is running', async ({ page }) => {
   await expect(slow.locator('.jp-InputArea-prompt')).not.toContainText('*');
   expect(seen.bodies.length).toBe(2);
 });
+
+/** koolGee's chat store, played in the test: what was saved, and the list it answers. */
+async function playChats(page: Page): Promise<{ saved: Map<string, any> }> {
+  const store = { saved: new Map<string, any>() };
+  const list = () => ({
+    chats: [...store.saved.values()]
+      .map(({ id, title, notebook, created, updated }) => ({ id, title, notebook, created, updated }))
+      .reverse()
+  });
+  await page.route('**/koolgee/gee/chats**', async route => {
+    const request = route.request();
+    const id = new URL(request.url()).pathname.split('/chats/')[1];
+    if (request.method() === 'PUT') {
+      const now = new Date().toISOString();
+      const chat = { ...request.postDataJSON(), id, created: store.saved.get(id)?.created ?? now, updated: now };
+      store.saved.delete(id);
+      store.saved.set(id, chat);
+      return route.fulfill({ json: chat });
+    }
+    if (request.method() === 'DELETE') {
+      store.saved.delete(id);
+      return route.fulfill({ json: list() });
+    }
+    if (id) {
+      const chat = store.saved.get(id);
+      return chat ? route.fulfill({ json: chat }) : route.fulfill({ status: 404, json: { error: { message: 'gone' } } });
+    }
+    return route.fulfill({ json: list() });
+  });
+  return store;
+}
+
+test('a chat is saved, listed under Past chats, opened again and deleted', async ({ page }) => {
+  // Signed in from the first moment; the replies are scripted once the cell's id is known.
+  await page.route('**/koolgee/gee/status*', route => route.fulfill({ json: signedIn }));
+  await open(page, 'plain.ipynb');
+  const cellId = await page.evaluate(() => {
+    const app = (window as any).jupyterapp;
+    return app.shell.currentWidget.content.widgets[1].model.id as string;
+  });
+  const seen = await scriptGee(page, [
+    () => [
+      { type: 'text', text: 'I will change it.' },
+      {
+        type: 'tool_use',
+        id: 'call-1',
+        name: 'edit_cell',
+        input: { cell_id: cellId, new_source: '2 + 3', summary: 'Add other numbers' }
+      }
+    ],
+    () => [{ type: 'text', text: 'Changed to **2 + 3**.' }],
+    () => [{ type: 'text', text: 'A second chat.' }],
+    () => [{ type: 'text', text: 'Carrying on.' }]
+  ]);
+  // After the replies, so that the list of chats is answered here and not as a reply.
+  const store = await playChats(page);
+  await page.locator('.kg-cb-gee').click();
+  const panel = page.locator('#kg-gee');
+  const input = panel.locator('.kg-gee-input');
+
+  await input.fill('Change the sum to 2 + 3');
+  await input.press('Enter');
+  await panel.locator('.kg-gee-log .kg-gee-accept').click();
+  await expect(panel).toContainText('Changed to 2 + 3.');
+  await expect.poll(() => store.saved.size).toBe(1);
+  const first = [...store.saved.values()][0];
+  expect(first.title).toBe('Change the sum to 2 + 3');
+  expect(first.notebook).toBe('plain.ipynb');
+  expect(first.transcript.map((item: any) => item.kind)).toEqual(['user', 'text', 'proposal', 'text']);
+  expect(first.transcript[2].answer).toBe('accept');
+
+  // A new chat, with its own question.
+  await panel.locator('.kg-gee-icon-button[aria-label="New chat"]').click();
+  await input.fill('Something else');
+  await input.press('Enter');
+  await expect(panel).toContainText('A second chat.');
+  await expect.poll(() => store.saved.size).toBe(2);
+
+  // The list: newest first, saying where the chats are kept.
+  await panel.locator('.kg-gee-past-button').click();
+  const rows = panel.locator('.kg-gee-past-row');
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0)).toContainText('Something else');
+  await expect(rows.nth(0)).toContainText('Open now');
+  await expect(rows.nth(1)).toContainText('Change the sum to 2 + 3');
+  await expect(rows.nth(1)).toContainText('plain.ipynb');
+  await expect(panel.locator('.kg-gee-past')).toContainText('saved on this computer only');
+  await expect(panel.locator('.kg-gee-log')).toBeHidden();
+
+  // Opening the first chat draws it again, with the change shown as decided.
+  await rows.nth(1).locator('.kg-gee-past-open-chat').click();
+  await expect(panel.locator('.kg-gee-past')).toBeHidden();
+  const log = panel.locator('.kg-gee-log');
+  await expect(log).toContainText('Change the sum to 2 + 3');
+  await expect(log).toContainText('Changed to 2 + 3.');
+  await expect(log).not.toContainText('A second chat.');
+  await expect(log.locator('.kg-gee-proposal')).toContainText('Accepted');
+  await expect(log.locator('.kg-gee-proposal button')).toHaveCount(0);
+
+  // Carrying on sends the whole earlier chat, and saves under the same chat.
+  await input.fill('And now?');
+  await input.press('Enter');
+  await expect(log).toContainText('Carrying on.');
+  const sent = seen.bodies[seen.bodies.length - 1].messages;
+  expect(sent.length).toBe(5);
+  expect(JSON.stringify(sent[0])).toContain('Change the sum to 2 + 3');
+  await expect.poll(() => store.saved.get(first.id)?.transcript.length).toBe(6);
+  expect(store.saved.size).toBe(2);
+
+  // Deleting asks first.
+  await panel.locator('.kg-gee-past-button').click();
+  const other = panel.locator('.kg-gee-past-row', { hasText: 'Something else' });
+  await other.hover();
+  await other.locator('.kg-gee-past-delete').click();
+  await expect(panel.locator('.kg-gee-past-confirm')).toContainText('Delete');
+  await panel.locator('.kg-gee-past-confirm .kg-gee-link').click();
+  await expect(panel.locator('.kg-gee-past-row')).toHaveCount(2);
+  await other.hover();
+  await other.locator('.kg-gee-past-delete').click();
+  await panel.locator('.kg-gee-past-yes').click();
+  await expect(panel.locator('.kg-gee-past-row')).toHaveCount(1);
+  expect([...store.saved.keys()]).toEqual([first.id]);
+  await panel.locator('.kg-gee-past-head .kg-gee-link').click();
+  await expect(log).toContainText('Carrying on.');
+});

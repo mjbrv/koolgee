@@ -11,6 +11,8 @@
  * - Learners sign in to an account on the Gee service, which holds the AI
  *   keys and each account's weekly and monthly allowance. The page talks only
  *   to koolGee's own server (`koolgee/gee/…`, see distribution/koolgee/gee.py).
+ * - Each chat is saved on the learner's computer when a reply ends, and can be
+ *   opened again from "Past chats" (distribution/koolgee/geechats.py).
  *
  * Without that server (JupyterLite, plain JupyterLab) there is no Ask Gee.
  */
@@ -24,9 +26,14 @@ import { Widget } from '@lumino/widgets';
 import {
   ASKS_FIRST,
   buildContext,
+  chatTitle,
+  cleanMessages,
+  cleanTranscript,
+  IChatSummary,
   IGeeStatus,
   IMessage,
   inputProblem,
+  newChatId,
   IToolResultBlock,
   IToolUseBlock,
   parseEvents,
@@ -34,6 +41,7 @@ import {
   targetCellId,
   toolLabel,
   toolUses,
+  TranscriptItem,
   unanswered,
   userMessage
 } from './geechat';
@@ -147,6 +155,13 @@ export const askGee: JupyterFrontEndPlugin<void> = {
     let available = false;
     let model = '';
     let messages: IMessage[] = [];
+    // What the chat has shown, kept beside the messages so a saved chat can be drawn again.
+    let transcript: TranscriptItem[] = [];
+    let chatId = newChatId();
+    // Chats already told "too long to save", so it is said once.
+    const unsaved = new Set<string>();
+    // Chats deleted while a reply was still being written: not saved again.
+    const dropped = new Set<string>();
     let busy = false;
     let abort: AbortController | null = null;
     let attached: { panel: NotebookPanel; cellId: string } | null = null;
@@ -186,10 +201,61 @@ export const askGee: JupyterFrontEndPlugin<void> = {
     const view = new GeeView({
       send: text => void ask(text),
       stop: () => stop(),
-      newChat: () => {
-        stop();
-        messages = [];
-        view.clear();
+      newChat: () => startFresh(),
+      listChats: async () => {
+        try {
+          const response = await request('chats');
+          const chats = response.ok ? (await response.json())?.chats : null;
+          return Array.isArray(chats) ? (chats as IChatSummary[]) : null;
+        } catch {
+          return null;
+        }
+      },
+      openChat: async id => {
+        if (id === chatId) {
+          // Already on screen, and newer there than the saved copy.
+          view.showPast(false);
+          return true;
+        }
+        try {
+          const response = await request(`chats/${id}`);
+          if (!response.ok) {
+            return false;
+          }
+          const saved = await response.json();
+          const restored = cleanMessages(saved?.messages);
+          const shown = cleanTranscript(saved?.transcript);
+          if (!restored || !shown.length) {
+            return false;
+          }
+          // A reply still being written belongs to the chat being left; it is saved there.
+          stop();
+          messages = restored;
+          transcript = shown;
+          chatId = id;
+          attached = null;
+          view.setCurrentChat(id);
+          view.restore(shown);
+          showAbout();
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      deleteChat: async id => {
+        try {
+          const deletingCurrent = id === chatId;
+          // A reply still winding down must not save the chat again.
+          dropped.add(id);
+          if (deletingCurrent) {
+            startFresh(true);
+          }
+          const response = await request(`chats/${id}`, { method: 'DELETE' });
+          const chats = response.ok ? (await response.json())?.chats : null;
+          return Array.isArray(chats) ? (chats as IChatSummary[]) : null;
+        } catch {
+          return null;
+        }
       },
       signIn: async (mode, fields: ISignInFields) => {
         try {
@@ -205,9 +271,7 @@ export const askGee: JupyterFrontEndPlugin<void> = {
         }
       },
       signOut: () => {
-        stop();
-        messages = [];
-        view.clear();
+        startFresh();
         void request('logout', { method: 'POST', body: '{}' })
           .then(r => r.json())
           .then(applyStatus)
@@ -249,6 +313,42 @@ export const askGee: JupyterFrontEndPlugin<void> = {
     panel.title.icon = geeIcon;
     panel.title.caption = 'Ask Gee';
     panel.node.append(view.node);
+
+    /** Leave the current chat (it stays saved) and begin an empty one. */
+    function startFresh(keepList = false): void {
+      stop();
+      messages = [];
+      transcript = [];
+      chatId = newChatId();
+      view.setCurrentChat(chatId);
+      if (keepList) {
+        view.restore([]);
+        view.showPast(true);
+      } else {
+        view.clear();
+      }
+    }
+
+    /** Save one chat on this computer. Quiet when it works; says so once when a chat is too long. */
+    async function saveChat(id: string, chat: IMessage[], shown: TranscriptItem[], notebook: string): Promise<void> {
+      if (!shown.length || dropped.has(id)) {
+        return;
+      }
+      try {
+        const response = await request(`chats/${id}`, {
+          method: 'PUT',
+          body: JSON.stringify({ title: chatTitle(shown), notebook, messages: chat, transcript: shown })
+        });
+        if (response.status === 413 && !unsaved.has(id)) {
+          unsaved.add(id);
+          if (id === chatId) {
+            view.addNotice('info', 'This chat is now too long to save. Start a new chat to keep saving.');
+          }
+        }
+      } catch {
+        // Not saved this time; the next reply tries again.
+      }
+    }
 
     function applyStatus(next: IGeeStatus): void {
       status = next;
@@ -381,7 +481,9 @@ export const askGee: JupyterFrontEndPlugin<void> = {
             // typed in it since, their work is not thrown away for a change they did not see.
             const now = cellIndex(nb!, cellId);
             if (now >= 0 && nb!.content.widgets[now].model.sharedModel.getSource() !== before) {
-              view.addNotice('info', 'That cell changed after Gee proposed the edit, so the edit was not applied.');
+              const words = 'That cell changed after Gee proposed the edit, so the edit was not applied.';
+              transcript.push({ kind: 'notice', level: 'info', text: words });
+              view.addNotice('info', words);
               return {
                 content:
                   'Not applied: the learner changed this cell after the change was proposed. ' +
@@ -567,7 +669,10 @@ export const askGee: JupyterFrontEndPlugin<void> = {
       // This question belongs to the chat it was asked in. "New chat" and signing out put a
       // new list in `messages`; a question still winding down then writes to the old one.
       const chat = messages;
+      const shown = transcript;
+      const id = chatId;
       const notice: typeof view.addNotice = (...args) => {
+        shown.push({ kind: 'notice', level: args[0], text: args[1] });
         if (chat === messages) {
           view.addNotice(...args);
         }
@@ -586,6 +691,7 @@ export const askGee: JupyterFrontEndPlugin<void> = {
         chat.push({ role: 'user', content: [...loose, ...fresh.content] });
       }
 
+      shown.push({ kind: 'user', text, ...(cellLabel ? { cell: cellLabel } : {}) });
       view.addUser(text, cellLabel);
       attached = null;
       showAbout();
@@ -594,7 +700,39 @@ export const askGee: JupyterFrontEndPlugin<void> = {
       view.setBusy(true);
       abort = new AbortController();
       const signal = abort.signal;
-      const reply = view.startReply();
+      const live = view.startReply();
+      // Everything the reply shows is also written down, for the saved chat.
+      const reply: IReplyView = {
+        text: delta => {
+          const last = shown[shown.length - 1];
+          if (last?.kind === 'text') {
+            last.text += delta;
+          } else {
+            shown.push({ kind: 'text', text: delta });
+          }
+          live.text(delta);
+        },
+        note: label => {
+          shown.push({ kind: 'note', text: label });
+          live.note(label);
+        },
+        proposal: proposal => {
+          const { title, summary, plain, lines } = proposal.spec;
+          const item: TranscriptItem = {
+            kind: 'proposal',
+            title,
+            lines,
+            ...(summary ? { summary } : {}),
+            ...(plain ? { plain: true } : {})
+          };
+          shown.push(item);
+          void proposal.decided.then(answer => {
+            item.answer = answer;
+          });
+          live.proposal(proposal);
+        },
+        done: () => live.done()
+      };
       try {
         for (let n = 0; n < MAX_STEPS; n++) {
           const result = await step(chat, reply, signal);
@@ -657,6 +795,7 @@ export const askGee: JupyterFrontEndPlugin<void> = {
         busy = false;
         abort = null;
         view.setBusy(false);
+        void saveChat(id, chat, shown, book.panel && !book.panel.isDisposed ? book.panel.title.label : '');
       }
     }
 

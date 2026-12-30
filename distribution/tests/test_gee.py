@@ -63,7 +63,11 @@ def test_a_damaged_account_file_reads_as_signed_out(gee_home):
 
 def test_routes():
     paths = [path for path, _ in gee.gee_routes("/base/")]
-    assert paths == [f"/base/koolgee/gee/{name}" for name in ("status", "signup", "login", "logout", "chat")]
+    assert paths[:6] == [
+        f"/base/koolgee/gee/{name}" for name in ("status", "signup", "login", "logout", "chat", "chats")
+    ]
+    # One saved chat, by its id.
+    assert paths[6].startswith("/base/koolgee/gee/chats/(") and len(paths) == 7
 
 
 async def test_status_says_not_set_up_without_a_service(jp_fetch, tmp_path, monkeypatch):
@@ -238,3 +242,18 @@ def test_requests_go_through_the_computers_proxy(monkeypatch):
         gee.open_url("GET", "https://gee.example.test/v1/me", {}, None, 5)
     assert opened["url"] == "https://gee.example.test/v1/me"
     assert opened["via"].get("https") == "http://proxy.example.test:3128"
+
+
+async def test_sign_in_remembers_whose_it_is(jp_fetch, gee_home, monkeypatch):
+    answer = json.dumps({"token": "tok", "user": {"email": "ada@example.test", "name": "Ada"}}).encode()
+    play_service(monkeypatch, lambda: Answer(200, answer))
+    await jp_fetch("koolgee", "gee", "login", method="POST", body=json.dumps({"email": "a", "password": "b"}))
+    assert gee.read_token() == "tok" and gee.read_email() == "ada@example.test"
+
+
+async def test_status_fills_in_whose_an_older_sign_in_is(jp_fetch, gee_home, monkeypatch):
+    gee.write_token("tok")
+    assert gee.read_email() == ""
+    play_service(monkeypatch, lambda: Answer(200, json.dumps({"user": {"email": "ada@example.test"}}).encode()))
+    await jp_fetch("koolgee", "gee", "status")
+    assert gee.read_token() == "tok" and gee.read_email() == "ada@example.test"
