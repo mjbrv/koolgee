@@ -12,6 +12,12 @@ import {
   OVERVIEW_CELL_CHARS,
   parseEvents,
   readCells,
+  chatTitle,
+  CHAT_TITLE_CHARS,
+  cleanMessages,
+  cleanTranscript,
+  newChatId,
+  whenLabel,
   targetCellId,
   resetLabel,
   safePath,
@@ -280,5 +286,87 @@ describe('targetCellId', () => {
     expect(targetCellId('add_cell', { after_cell_id: 'c1' })).toBe('c1');
     expect(targetCellId('edit_cell', { cell_id: '""' })).toBe('""');
     expect(targetCellId('run_cell', {})).toBe('');
+  });
+});
+
+describe('past chats', () => {
+  it('names a chat after its first question, on one short line', () => {
+    expect(chatTitle([])).toBe('Chat');
+    expect(chatTitle([{ kind: 'notice', level: 'info', text: 'Stopped.' }])).toBe('Chat');
+    expect(chatTitle([{ kind: 'text', text: 'x' }, { kind: 'user', text: '  Explain\n this  cell ' }])).toBe(
+      'Explain this cell'
+    );
+    const long = chatTitle([{ kind: 'user', text: 'word '.repeat(40) }]);
+    expect(long.length).toBeLessThanOrEqual(CHAT_TITLE_CHARS);
+    expect(long.endsWith('\u2026')).toBe(true);
+    // An emoji where the title is cut is left out whole.
+    const face = '\u{1F600}';
+    expect(chatTitle([{ kind: 'user', text: 'x'.repeat(CHAT_TITLE_CHARS - 2) + face + 'more' }])).toBe(
+      'x'.repeat(CHAT_TITLE_CHARS - 2) + '\u2026'
+    );
+  });
+
+  it('keeps only what it knows from a saved chat', () => {
+    const cleaned = cleanTranscript([
+      { kind: 'user', text: 'hi', cell: 'Cell 2', extra: 1 },
+      { kind: 'text', text: 'hello' },
+      { kind: 'note', text: 'Read 2 cells' },
+      { kind: 'notice', level: 'shout', text: 'Stopped.' },
+      {
+        kind: 'proposal',
+        title: 'Change to cell 1',
+        summary: 'why',
+        plain: 'yes',
+        answer: 'maybe',
+        lines: [{ kind: 'add', text: 'x = 1', newNo: 1 }, { kind: 'odd', text: 'no' }, 'junk']
+      },
+      { kind: 'proposal', title: 'No lines' },
+      { kind: 'script', text: 'x' },
+      { kind: 'text', text: 5 },
+      null,
+      'words'
+    ]);
+    expect(cleaned).toEqual([
+      { kind: 'user', text: 'hi', cell: 'Cell 2' },
+      { kind: 'text', text: 'hello' },
+      { kind: 'note', text: 'Read 2 cells' },
+      { kind: 'notice', level: 'info', text: 'Stopped.' },
+      { kind: 'proposal', title: 'Change to cell 1', summary: 'why', lines: [{ kind: 'add', text: 'x = 1', newNo: 1 }] }
+    ]);
+    expect(cleanTranscript('not a list')).toEqual([]);
+    expect(cleanTranscript([{ kind: 'proposal', title: 't', lines: [], answer: 'reject' }])).toEqual([
+      { kind: 'proposal', title: 't', lines: [], answer: 'reject' }
+    ]);
+  });
+
+  it('accepts saved messages only when they are messages', () => {
+    const good = [
+      { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'hello' }], raw: { any: 'thing' } }
+    ];
+    expect(cleanMessages(good)).toBe(good);
+    expect(cleanMessages([])).toEqual([]);
+    expect(cleanMessages('x')).toBeNull();
+    expect(cleanMessages([{ role: 'system', content: [] }])).toBeNull();
+    expect(cleanMessages([{ role: 'user', content: 'hi' }])).toBeNull();
+    expect(cleanMessages([{ role: 'user', content: ['hi'] }])).toBeNull();
+    expect(cleanMessages([null])).toBeNull();
+  });
+
+  it('says when a chat was last used', () => {
+    const now = new Date(2026, 11, 30, 15, 0, 0);
+    const ago = (minutes: number) => new Date(now.getTime() - minutes * 60_000).toISOString();
+    expect(whenLabel(ago(0), now)).toBe('Just now');
+    expect(whenLabel(ago(5), now)).toBe('5 min ago');
+    expect(whenLabel(ago(3 * 60), now)).toBe('3 h ago');
+    expect(whenLabel(ago(20 * 60), now)).toBe('Yesterday');
+    expect(whenLabel(ago(4 * 24 * 60), now)).toMatch(/26/);
+    expect(whenLabel('not a date', now)).toBe('');
+  });
+
+  it('makes chat ids the server accepts', () => {
+    const id = newChatId();
+    expect(id).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
+    expect(newChatId()).not.toBe(id);
   });
 });

@@ -8,6 +8,7 @@ passes requests on:
     POST <base_url>/koolgee/gee/signup | login    {email, password, ...}
     POST <base_url>/koolgee/gee/logout
     POST <base_url>/koolgee/gee/chat              the reply, streamed as it is written
+    GET  <base_url>/koolgee/gee/chats             past chats, kept on this computer (geechats.py)
 
 Where the service lives: the `KOOLGEE_GEE_URL` environment variable, else
 `DEFAULT_SERVICE_URL` below. With neither, Ask Gee says it is not set up.
@@ -24,6 +25,8 @@ from pathlib import Path
 from jupyter_server.base.handlers import APIHandler
 from jupyter_server.utils import url_path_join
 from tornado import web
+
+from . import geechats
 
 # The public Gee service, once there is one (for example "https://gee.koolgee.com").
 DEFAULT_SERVICE_URL = ""
@@ -51,7 +54,25 @@ def read_token() -> str:
     return token if isinstance(token, str) else ""
 
 
-def write_token(token: str) -> None:
+def read_email() -> str:
+    """Whose sign-in is saved, or "" when that is not known."""
+    try:
+        saved = json.loads((home() / ACCOUNT_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(saved, dict) or saved.get("service") != service_url() or not saved.get("token"):
+        return ""
+    email = saved.get("email")
+    return email if isinstance(email, str) else ""
+
+
+def email_of(account: dict) -> str:
+    user = account.get("user")
+    email = user.get("email") if isinstance(user, dict) else None
+    return email if isinstance(email, str) else ""
+
+
+def write_token(token: str, email: str = "") -> None:
     folder = home()
     folder.mkdir(parents=True, exist_ok=True)
     file = folder / ACCOUNT_FILE
@@ -63,7 +84,11 @@ def write_token(token: str) -> None:
             os.chmod(file, 0o600)
         except OSError:
             pass
-        out.write(json.dumps({"service": service_url(), "token": token}))
+        saved = {"service": service_url(), "token": token}
+        if email:
+            # Past chats are kept per account (geechats.py).
+            saved["email"] = email
+        out.write(json.dumps(saved))
 
 
 def forget_token() -> None:
@@ -151,6 +176,11 @@ class StatusHandler(GeeHandler):
             return self.reply(200, {"configured": True, "signedIn": False})
         status, data = await call("GET", "/v1/me", token=token)
         if status == 200:
+            email = email_of(data)
+            if email and read_token() == token and email != read_email():
+                # A sign-in saved by an older version did not say whose it was. (Signing out
+                # while the service was answering must not bring the sign-in back.)
+                write_token(token, email)
             return self.reply(200, {"configured": True, "signedIn": True, **data})
         if status == 401:
             forget_token()
@@ -170,7 +200,7 @@ class SignInHandler(GeeHandler):
             return self.reply(503, {"error": {"code": "not_configured", "message": "Ask Gee is not set up."}})
         status, data = await call("POST", self.path, self.body())
         if status == 200 and isinstance(data.get("token"), str):
-            write_token(data.pop("token"))
+            write_token(data.pop("token"), email_of(data))
             return self.reply(200, {"configured": True, "signedIn": True, **data})
         self.reply(status or 503, data)
 
@@ -269,6 +299,66 @@ class ChatHandler(GeeHandler):
         self.reply(status, data)
 
 
+class ChatsHandler(GeeHandler):
+    """Past chats of the signed-in account, kept on this computer."""
+
+    def folder(self):
+        email = read_email()
+        if not service_url() or not email:
+            self.reply(401, {"error": {"code": "signed_out", "message": "Please sign in to Ask Gee."}})
+            return None
+        return geechats.account_folder(home(), service_url(), email)
+
+    @web.authenticated
+    async def get(self, chat_id: str = ""):
+        folder = self.folder()
+        if folder is None:
+            return
+        if not chat_id:
+            return self.reply(200, {"chats": await in_thread(geechats.list_chats, folder)})
+        chat = await in_thread(geechats.read_chat, folder, chat_id)
+        if chat is None:
+            return self.reply(404, {"error": {"code": "not_found", "message": "That chat is no longer saved."}})
+        self.reply(200, chat)
+
+    @web.authenticated
+    async def put(self, chat_id: str = ""):
+        folder = self.folder()
+        if folder is None:
+            return
+        if not chat_id:
+            return self.reply(405, {"error": {"code": "bad_request", "message": "Name the chat to save."}})
+        too_long = {"error": {"code": "too_large", "message": "This chat is too long to save."}}
+        if len(self.request.body) > geechats.MAX_CHAT_BYTES:
+            return self.reply(413, too_long)
+        sent = self.body()
+        account = sent.get("account")
+        if isinstance(account, str) and account and account != read_email():
+            # Someone else signed in since the question was asked: not theirs to keep.
+            return self.reply(409, {"error": {"code": "other_account", "message": "This chat belongs to another account."}})
+        try:
+            saved = await in_thread(geechats.save_chat, folder, chat_id, sent)
+        except geechats.ChatTooLong:
+            return self.reply(413, too_long)
+        except geechats.BadChat as problem:
+            return self.reply(400, {"error": {"code": "bad_request", "message": str(problem)}})
+        except OSError:
+            return self.reply(500, {"error": {"code": "not_saved", "message": "This chat could not be saved."}})
+        self.reply(200, saved)
+
+    @web.authenticated
+    async def delete(self, chat_id: str = ""):
+        folder = self.folder()
+        if folder is None:
+            return
+        if chat_id:
+            try:
+                await in_thread(geechats.delete_chat, folder, chat_id)
+            except OSError:
+                return self.reply(500, {"error": {"code": "not_saved", "message": "This chat could not be deleted."}})
+        self.reply(200, {"chats": await in_thread(geechats.list_chats, folder)})
+
+
 def gee_routes(base_url: str) -> list:
     def route(name: str) -> str:
         return url_path_join(base_url, "koolgee", "gee", name)
@@ -279,4 +369,6 @@ def gee_routes(base_url: str) -> list:
         (route("login"), LoginHandler),
         (route("logout"), LogoutHandler),
         (route("chat"), ChatHandler),
+        (route("chats"), ChatsHandler),
+        (route("chats") + r"/([A-Za-z0-9_-]{8,64})", ChatsHandler),
     ]

@@ -42,6 +42,11 @@ under an error), and Gee can explain code, edit a cell, add or delete cells, run
 write a new notebook. Every change is shown first, added lines in green and removed lines in
 red, and nothing changes until the learner presses **Accept**.
 
+Each chat is saved when Gee finishes a reply, and **Past chats** (the clock button at the top
+of the panel) lists them to open again or delete. Chats are kept on the learner's own
+computer, in `.koolgee/gee-chats` in their home folder, one folder per account; they are
+never sent to the Gee service. The newest 100 chats are kept.
+
 Learners sign in with an account. The AI keys (Claude, OpenAI, Gemini), the accounts and each
 plan's weekly and monthly allowance live in the **Gee service**, which you host:
 [service/README.md](service/README.md). Until koolGee is told where that service is

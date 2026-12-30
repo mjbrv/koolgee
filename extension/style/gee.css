@@ -773,3 +773,163 @@ body[data-kg-gee='on'] .kg-err-ask:hover {
     display: none;
   }
 }
+
+/* ---------- Past chats: the list shown in place of the chat ---------- */
+.kg-gee-past {
+  display: none;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.kg-gee-past-open .kg-gee-past {
+  display: flex;
+}
+
+.kg-gee-past-open .kg-gee-log,
+.kg-gee-past-open .kg-gee-about,
+.kg-gee-past-open .kg-gee-form {
+  display: none;
+}
+
+.kg-gee-past-button[aria-pressed='true'] {
+  color: var(--jp-brand-color1);
+  background: color-mix(in srgb, var(--jp-brand-color1) 12%, transparent);
+}
+
+.kg-gee-past-head {
+  display: flex;
+  flex: none;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 12px 6px;
+}
+
+.kg-gee-past-title {
+  font-size: var(--jp-ui-font-size2);
+  font-weight: 700;
+}
+
+.kg-gee-past-list {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 0;
+  padding: 4px 8px;
+  overflow-y: auto;
+}
+
+.kg-gee-past-empty,
+.kg-gee-past-where {
+  margin: 0;
+  padding: 8px 4px;
+  font-size: var(--jp-ui-font-size0);
+  line-height: 1.5;
+  color: var(--jp-ui-font-color2);
+}
+
+.kg-gee-past-where {
+  flex: none;
+  padding: 6px 12px 8px;
+  border-top: 1px solid var(--jp-border-color2);
+}
+
+.kg-gee-past-row {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+}
+
+.kg-gee-past-row:hover,
+.kg-gee-past-row:focus-within {
+  border-color: var(--jp-border-color2);
+  background: var(--jp-layout-color0);
+}
+
+.kg-gee-past-current {
+  border-color: color-mix(in srgb, var(--jp-brand-color1) 45%, transparent);
+  background: color-mix(in srgb, var(--jp-brand-color1) 7%, transparent);
+}
+
+.kg-gee-past-open-chat {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 8px;
+  font: inherit;
+  text-align: left;
+  color: var(--jp-ui-font-color1);
+  background: transparent;
+  cursor: pointer;
+}
+
+.kg-gee-past-open-chat:disabled {
+  cursor: progress;
+  opacity: 0.6;
+}
+
+.kg-gee-past-name,
+.kg-gee-past-about {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kg-gee-past-name {
+  font-weight: 600;
+}
+
+.kg-gee-past-about {
+  font-size: var(--jp-ui-font-size0);
+  color: var(--jp-ui-font-color2);
+}
+
+.kg-gee-past-delete {
+  margin-right: 4px;
+  opacity: 0;
+}
+
+.kg-gee-past-row:hover .kg-gee-past-delete,
+.kg-gee-past-row:focus-within .kg-gee-past-delete {
+  opacity: 1;
+}
+
+.kg-gee-past-delete:hover {
+  color: var(--kg-diff-del);
+}
+
+.kg-gee-past-confirm {
+  gap: 10px;
+  padding: 7px 8px;
+  border-color: var(--jp-border-color2);
+  background: var(--jp-layout-color0);
+}
+
+.kg-gee-past-question {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kg-gee-past-open-chat:focus-visible,
+.kg-gee-past-button:focus-visible {
+  outline: 2px solid var(--jp-brand-color1);
+  outline-offset: 1px;
+}
+
+@media (hover: none) {
+  .kg-gee-past-delete {
+    opacity: 1;
+  }
+}
