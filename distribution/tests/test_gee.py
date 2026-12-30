@@ -257,3 +257,15 @@ async def test_status_fills_in_whose_an_older_sign_in_is(jp_fetch, gee_home, mon
     play_service(monkeypatch, lambda: Answer(200, json.dumps({"user": {"email": "ada@example.test"}}).encode()))
     await jp_fetch("koolgee", "gee", "status")
     assert gee.read_token() == "tok" and gee.read_email() == "ada@example.test"
+
+
+async def test_signing_out_during_a_status_check_stays_signed_out(jp_fetch, gee_home, monkeypatch):
+    gee.write_token("tok")
+
+    async def slow_answer(method, path, body=None, token=""):
+        gee.forget_token()  # The learner signs out while the service is answering.
+        return 200, {"user": {"email": "ada@example.test"}}
+
+    monkeypatch.setattr(gee, "call", slow_answer)
+    await jp_fetch("koolgee", "gee", "status")
+    assert gee.read_token() == ""

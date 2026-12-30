@@ -464,3 +464,71 @@ test('a chat is saved, listed under Past chats, opened again and deleted', async
   await panel.locator('.kg-gee-past-head .kg-gee-link').click();
   await expect(log).toContainText('Carrying on.');
 });
+
+test('Past chats gives way to a question, and marks the first chat as open', async ({ page }) => {
+  await scriptGee(page, [
+    () => [{ type: 'text', text: 'First answer.' }],
+    () => [{ type: 'text', text: 'It adds numbers.' }]
+  ]);
+  const store = await playChats(page);
+  await open(page, 'plain.ipynb');
+  await page.locator('.kg-cb-gee').click();
+  const panel = page.locator('#kg-gee');
+  await panel.locator('.kg-gee-input').fill('Hello');
+  await panel.locator('.kg-gee-input').press('Enter');
+  await expect.poll(() => store.saved.size).toBe(1);
+
+  await panel.locator('.kg-gee-past-button').click();
+  await expect(panel.locator('.kg-gee-past-current')).toContainText('Open now');
+  // Asked from the notebook while the list covers the chat.
+  await page.locator('.jp-Notebook .jp-CodeCell').first().click();
+  await page.evaluate(() => (window as any).jupyterapp.commands.execute('course-kit:gee-explain-cell'));
+  await expect(panel.locator('.kg-gee-past')).toBeHidden();
+  await expect(panel.locator('.kg-gee-log')).toBeVisible();
+  await expect(panel.locator('.kg-gee-log')).toContainText('It adds numbers.');
+
+  // Deleting the chat on screen empties it and leaves the list open.
+  await expect.poll(() => [...store.saved.values()][0].transcript.length).toBe(4);
+  await panel.locator('.kg-gee-past-button').click();
+  await panel.locator('.kg-gee-past-row').hover();
+  await panel.locator('.kg-gee-past-delete').click();
+  await panel.locator('.kg-gee-past-yes').click();
+  await expect(panel.locator('.kg-gee-past')).toContainText('No past chats yet');
+  await panel.locator('.kg-gee-past-head .kg-gee-link').click();
+  await expect(panel.locator('.kg-gee-welcome')).toBeVisible();
+  expect(store.saved.size).toBe(0);
+});
+
+test('signing out saves the chat first, and the next account does not see it', async ({ page }) => {
+  await scriptGee(page, [() => [{ type: 'text', text: 'For Ada only.' }]]);
+  const store = await playChats(page);
+  const order: string[] = [];
+  page.on('request', request => {
+    if (request.method() === 'PUT' && request.url().includes('/gee/chats/')) {
+      order.push('save');
+    }
+  });
+  // The reply is still on its way when Ada signs out.
+  await page.route('**/koolgee/gee/chat', () => undefined);
+  await page.route('**/koolgee/gee/logout', route => {
+    order.push('logout');
+    return route.fulfill({ json: { configured: true, signedIn: false } });
+  });
+  await page.route('**/koolgee/gee/login', route =>
+    route.fulfill({ json: { ...signedIn, user: { ...signedIn.user, email: 'bob@example.test', name: 'Bob' } } })
+  );
+  await open(page, 'plain.ipynb');
+  await page.locator('.kg-cb-gee').click();
+  const panel = page.locator('#kg-gee');
+  await panel.locator('.kg-gee-input').fill('A private question');
+  await panel.locator('.kg-gee-input').press('Enter');
+  await expect(panel.locator('.kg-gee-typing')).toBeVisible();
+  await panel.locator('.kg-gee-account .kg-gee-link', { hasText: 'Sign out' }).click();
+  await panel.locator('input[type="email"]').fill('bob@example.test');
+  await panel.locator('input[type="password"]').fill('test-password');
+  await panel.locator('.kg-gee-signin button[type="submit"]').click();
+  await expect(panel.locator('.kg-gee-welcome')).toContainText('Hi Bob');
+  await expect(panel.locator('.kg-gee-log')).not.toContainText('A private question');
+  expect(order).toEqual(['save', 'logout']);
+  expect([...store.saved.values()][0].account).toBe('ada@example.test');
+});

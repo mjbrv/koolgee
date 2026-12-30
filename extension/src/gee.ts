@@ -158,6 +158,14 @@ export const askGee: JupyterFrontEndPlugin<void> = {
     // What the chat has shown, kept beside the messages so a saved chat can be drawn again.
     let transcript: TranscriptItem[] = [];
     let chatId = newChatId();
+    // Whose chat is on screen: the email of the account last signed in.
+    let owner = '';
+    // Counts moves between chats and questions, so a chat that opens late does not replace a newer one.
+    let moves = 0;
+    // Saves run one after another, so an older copy of a chat never lands on a newer one.
+    let saving: Promise<void> = Promise.resolve();
+    // The question being answered or winding down; `done` once its chat is saved.
+    let asking: { id: string; done: Promise<void> } | null = null;
     // Chats already told "too long to save", so it is said once.
     const unsaved = new Set<string>();
     // Chats deleted while a reply was still being written: not saved again.
@@ -212,17 +220,26 @@ export const askGee: JupyterFrontEndPlugin<void> = {
         }
       },
       openChat: async id => {
+        const move = ++moves;
         if (id === chatId) {
           // Already on screen, and newer there than the saved copy.
           view.showPast(false);
           return true;
         }
         try {
+          if (asking?.id === id) {
+            // Just left, and its last reply is still being saved.
+            await settled();
+          }
           const response = await request(`chats/${id}`);
           if (!response.ok) {
             return false;
           }
           const saved = await response.json();
+          if (move !== moves) {
+            // Another chat, a new question or a sign-out came first.
+            return true;
+          }
           const restored = cleanMessages(saved?.messages);
           const shown = cleanTranscript(saved?.transcript);
           if (!restored || !shown.length) {
@@ -250,10 +267,18 @@ export const askGee: JupyterFrontEndPlugin<void> = {
           if (deletingCurrent) {
             startFresh(true);
           }
+          // A save already on its way would bring the chat back.
+          await saving;
           const response = await request(`chats/${id}`, { method: 'DELETE' });
-          const chats = response.ok ? (await response.json())?.chats : null;
+          if (!response.ok) {
+            // Still there, so it may be opened, carried on and saved.
+            dropped.delete(id);
+            return null;
+          }
+          const chats = (await response.json())?.chats;
           return Array.isArray(chats) ? (chats as IChatSummary[]) : null;
         } catch {
+          dropped.delete(id);
           return null;
         }
       },
@@ -272,7 +297,9 @@ export const askGee: JupyterFrontEndPlugin<void> = {
       },
       signOut: () => {
         startFresh();
-        void request('logout', { method: 'POST', body: '{}' })
+        // The chat being left is saved first: afterwards there is no account to save it for.
+        void settled()
+          .then(() => request('logout', { method: 'POST', body: '{}' }))
           .then(r => r.json())
           .then(applyStatus)
           .catch(() => applyStatus({ configured: true, signedIn: false }));
@@ -293,7 +320,7 @@ export const askGee: JupyterFrontEndPlugin<void> = {
       renderMarkdown: (host, text) => {
         if (!replyMime) {
           host.textContent = text;
-          return;
+          return Promise.resolve();
         }
         let renderer = renderers.get(host);
         if (!renderer) {
@@ -301,9 +328,9 @@ export const askGee: JupyterFrontEndPlugin<void> = {
           renderers.set(host, renderer);
           host.replaceChildren(renderer.node);
         }
-        void renderer.renderModel(
-          replyMime.createModel({ data: { 'text/markdown': text }, trusted: false })
-        );
+        return renderer
+          .renderModel(replyMime.createModel({ data: { 'text/markdown': text }, trusted: false }))
+          .catch(() => undefined);
       }
     });
 
@@ -313,32 +340,47 @@ export const askGee: JupyterFrontEndPlugin<void> = {
     panel.title.icon = geeIcon;
     panel.title.caption = 'Ask Gee';
     panel.node.append(view.node);
+    view.setCurrentChat(chatId);
+
+    /** Resolves when the last question is over and its chat saved, or after a short wait. */
+    async function settled(): Promise<void> {
+      await Promise.race([asking?.done, new Promise(resolve => window.setTimeout(resolve, 3000))]);
+    }
 
     /** Leave the current chat (it stays saved) and begin an empty one. */
     function startFresh(keepList = false): void {
       stop();
+      moves++;
       messages = [];
       transcript = [];
       chatId = newChatId();
       view.setCurrentChat(chatId);
-      if (keepList) {
-        view.restore([]);
-        view.showPast(true);
-      } else {
-        view.clear();
-      }
+      view.clear(keepList);
     }
 
     /** Save one chat on this computer. Quiet when it works; says so once when a chat is too long. */
-    async function saveChat(id: string, chat: IMessage[], shown: TranscriptItem[], notebook: string): Promise<void> {
-      if (!shown.length || dropped.has(id)) {
+    function saveChat(
+      id: string,
+      account: string,
+      chat: IMessage[],
+      shown: TranscriptItem[],
+      notebook: string
+    ): Promise<void> {
+      if (!shown.length) {
+        return saving;
+      }
+      // Written down now: by its turn, the next question may already be in the chat.
+      const body = JSON.stringify({ account, title: chatTitle(shown), notebook, messages: chat, transcript: shown });
+      saving = saving.then(() => sendChat(id, body));
+      return saving;
+    }
+
+    async function sendChat(id: string, body: string): Promise<void> {
+      if (dropped.has(id)) {
         return;
       }
       try {
-        const response = await request(`chats/${id}`, {
-          method: 'PUT',
-          body: JSON.stringify({ title: chatTitle(shown), notebook, messages: chat, transcript: shown })
-        });
+        const response = await request(`chats/${id}`, { method: 'PUT', body });
         if (response.status === 413 && !unsaved.has(id)) {
           unsaved.add(id);
           if (id === chatId) {
@@ -364,6 +406,14 @@ export const askGee: JupyterFrontEndPlugin<void> = {
         models[0]?.key ??
         '';
       view.setStatus(next, model);
+      const email = next.signedIn ? next.user?.email ?? '' : '';
+      if (email) {
+        if (owner && owner !== email) {
+          // Someone else signed in: the chat on screen is not theirs to see or to keep.
+          startFresh();
+        }
+        owner = email;
+      }
       showAbout();
     }
 
@@ -671,6 +721,11 @@ export const askGee: JupyterFrontEndPlugin<void> = {
       const chat = messages;
       const shown = transcript;
       const id = chatId;
+      const account = owner;
+      moves++;
+      let finished: () => void = () => undefined;
+      const question = { id, done: new Promise<void>(resolve => (finished = resolve)) };
+      asking = question;
       const notice: typeof view.addNotice = (...args) => {
         shown.push({ kind: 'notice', level: args[0], text: args[1] });
         if (chat === messages) {
@@ -795,7 +850,13 @@ export const askGee: JupyterFrontEndPlugin<void> = {
         busy = false;
         abort = null;
         view.setBusy(false);
-        void saveChat(id, chat, shown, book.panel && !book.panel.isDisposed ? book.panel.title.label : '');
+        const notebook = book.panel && !book.panel.isDisposed ? book.panel.title.label : '';
+        void saveChat(id, account, chat, shown, notebook).then(() => {
+          finished();
+          if (asking === question) {
+            asking = null;
+          }
+        });
       }
     }
 

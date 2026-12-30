@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -34,8 +35,16 @@ MAX_NOTEBOOK = 300
 CHAT_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 
+# Requests run in threads, and each change reads the list before it writes it.
+_lock = threading.RLock()
+
+
 class BadChat(ValueError):
     """What was sent is not a chat that can be saved."""
+
+
+class ChatTooLong(BadChat):
+    """The chat is past MAX_CHAT_BYTES."""
 
 
 def account_folder(home: Path, service: str, email: str) -> Path:
@@ -48,14 +57,32 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _write(file: Path, data) -> None:
-    """Write JSON so that a crash part-way leaves the old file, readable by this user only."""
+def _json(data) -> bytes:
+    # "replace": half of an emoji (text cut in the middle of one) cannot be written as UTF-8.
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")
+
+
+def _write(file: Path, data: bytes) -> None:
+    """Write a file so that a crash part-way leaves the old one, readable by this user only."""
     file.parent.mkdir(parents=True, exist_ok=True)
-    part = file.with_name(file.name + ".part")
-    handle = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(handle, "w", encoding="utf-8") as out:
-        out.write(json.dumps(data, ensure_ascii=False))
-    os.replace(part, file)
+    # Named per process: several koolGee windows may save to the same folder.
+    part = file.with_name(f"{file.name}.{os.getpid()}.part")
+    try:
+        handle = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(handle, "wb") as out:
+            out.write(data)
+        os.replace(part, file)
+    except OSError:
+        part.unlink(missing_ok=True)
+        raise
+
+
+def _write_index(folder: Path, index: list[dict]) -> None:
+    """Save the list. It can always be built again from the chats, so failing here loses nothing."""
+    try:
+        _write(folder / INDEX_FILE, _json(index))
+    except OSError:
+        pass
 
 
 def _read(file: Path):
@@ -73,39 +100,38 @@ def _is_summary(entry) -> bool:
     return (
         isinstance(entry, dict)
         and isinstance(entry.get("id"), str)
-        and bool(CHAT_ID.match(entry["id"]))
+        and bool(CHAT_ID.fullmatch(entry["id"]))
         and all(isinstance(entry.get(key), str) for key in ("title", "notebook", "created", "updated"))
     )
 
 
 def list_chats(folder: Path) -> list[dict]:
-    """Every saved chat's summary, newest first."""
-    index = _read(folder / INDEX_FILE)
-    if not isinstance(index, list) or not all(_is_summary(entry) for entry in index):
-        index = _rebuild(folder)
-    return sorted((_summary(entry) for entry in index), key=lambda entry: entry["updated"], reverse=True)
+    """Every saved chat's summary, newest first.
 
-
-def _rebuild(folder: Path) -> list[dict]:
-    """The list, read from the chats themselves: for a lost or damaged index."""
-    found = []
-    try:
-        files = sorted(folder.glob("*.json"))
-    except OSError:
-        return []
-    for file in files:
-        if file.name == INDEX_FILE:
-            continue
-        chat = _read(file)
-        if _is_summary(chat) and chat["id"] == file.stem:
-            found.append(_summary(chat))
-    if found:
-        _write(folder / INDEX_FILE, found)
-    return found
+    The index saves reading every chat, but the chat files decide: another koolGee
+    window may have written the index without a chat this one saved.
+    """
+    with _lock:
+        index = _read(folder / INDEX_FILE)
+        listed = {entry["id"]: _summary(entry) for entry in index if _is_summary(entry)} if isinstance(index, list) else {}
+        try:
+            files = {file.stem: file for file in sorted(folder.glob("*.json")) if file.name != INDEX_FILE}
+        except OSError:
+            files = {}
+        found = [entry for chat_id, entry in listed.items() if chat_id in files]
+        for chat_id, file in files.items():
+            if chat_id not in listed:
+                chat = _read(file)
+                if _is_summary(chat) and chat["id"] == chat_id:
+                    found.append(_summary(chat))
+        if found != index and (found or index):
+            _write_index(folder, found)
+        return sorted(found, key=lambda entry: entry["updated"], reverse=True)
 
 
 def read_chat(folder: Path, chat_id: str) -> dict | None:
-    chat = _read(folder / f"{chat_id}.json")
+    with _lock:
+        chat = _read(folder / f"{chat_id}.json")
     if not _is_summary(chat) or chat["id"] != chat_id:
         return None
     if not isinstance(chat.get("messages"), list) or not isinstance(chat.get("transcript"), list):
@@ -122,6 +148,11 @@ def save_chat(folder: Path, chat_id: str, sent: dict) -> dict:
     messages, transcript = sent.get("messages"), sent.get("transcript")
     if not isinstance(messages, list) or not isinstance(transcript, list) or not transcript:
         raise BadChat("A chat needs its messages and what was shown.")
+    with _lock:
+        return _save(folder, chat_id, sent, messages, transcript)
+
+
+def _save(folder: Path, chat_id: str, sent: dict, messages: list, transcript: list) -> dict:
     now = _now()
     before = _read(folder / f"{chat_id}.json")
     created = before["created"] if _is_summary(before) else now
@@ -134,25 +165,23 @@ def save_chat(folder: Path, chat_id: str, sent: dict) -> dict:
         "messages": messages,
         "transcript": transcript,
     }
-    if len(json.dumps(chat, ensure_ascii=False).encode()) > MAX_CHAT_BYTES:
-        raise BadChat("This chat is too long to save.")
-    _write(folder / f"{chat_id}.json", chat)
+    data = _json(chat)
+    if len(data) > MAX_CHAT_BYTES:
+        raise ChatTooLong("This chat is too long to save.")
+    _write(folder / f"{chat_id}.json", data)
     index = [entry for entry in list_chats(folder) if entry["id"] != chat_id]
     index.insert(0, _summary(chat))
     for old in index[MAX_CHATS:]:
-        _remove(folder / f"{old['id']}.json")
-    _write(folder / INDEX_FILE, index[:MAX_CHATS])
+        try:
+            (folder / f"{old['id']}.json").unlink(missing_ok=True)
+        except OSError:
+            pass  # In use just now; the next save tries again.
+    _write_index(folder, index[:MAX_CHATS])
     return _summary(chat)
 
 
-def _remove(file: Path) -> None:
-    try:
-        file.unlink()
-    except OSError:
-        pass
-
-
 def delete_chat(folder: Path, chat_id: str) -> None:
-    _remove(folder / f"{chat_id}.json")
-    index = [entry for entry in list_chats(folder) if entry["id"] != chat_id]
-    _write(folder / INDEX_FILE, index)
+    """Delete one chat. Raises OSError when its file could not be removed."""
+    with _lock:
+        (folder / f"{chat_id}.json").unlink(missing_ok=True)
+        list_chats(folder)  # Takes the chat off the saved list too.

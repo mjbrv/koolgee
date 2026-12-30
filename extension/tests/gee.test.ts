@@ -299,6 +299,11 @@ describe('past chats', () => {
     const long = chatTitle([{ kind: 'user', text: 'word '.repeat(40) }]);
     expect(long.length).toBeLessThanOrEqual(CHAT_TITLE_CHARS);
     expect(long.endsWith('\u2026')).toBe(true);
+    // An emoji where the title is cut is left out whole.
+    const face = '\u{1F600}';
+    expect(chatTitle([{ kind: 'user', text: 'x'.repeat(CHAT_TITLE_CHARS - 2) + face + 'more' }])).toBe(
+      'x'.repeat(CHAT_TITLE_CHARS - 2) + '\u2026'
+    );
   });
 
   it('keeps only what it knows from a saved chat', () => {

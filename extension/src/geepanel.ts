@@ -238,8 +238,8 @@ export interface IGeeActions {
   pickModel(key: string): void;
   detachCell(): void;
   refresh(): void;
-  /** Turn Markdown into the reply shown in `host`. */
-  renderMarkdown(host: HTMLElement, text: string): void;
+  /** Turn Markdown into the reply shown in `host`; resolves once it is drawn. */
+  renderMarkdown(host: HTMLElement, text: string): Promise<void>;
   /** The chats saved on this computer, newest first; null when they could not be read. */
   listChats(): Promise<IChatSummary[] | null>;
   /** Show a saved chat in place of the current one. Resolves to false when it could not be opened. */
@@ -440,8 +440,10 @@ export class GeeView {
 
   // ---- the conversation ---------------------------------------------------
 
-  clear(): void {
-    this.showPast(false);
+  clear(keepList = false): void {
+    if (!keepList) {
+      this.showPast(false);
+    }
     this.log.replaceChildren();
     this.welcome();
   }
@@ -455,6 +457,7 @@ export class GeeView {
   restore(items: ReadonlyArray<TranscriptItem>): void {
     this.showPast(false);
     this.log.replaceChildren();
+    this.drawing = [];
     let reply: IReplyView | null = null;
     const end = () => {
       reply?.done();
@@ -493,6 +496,13 @@ export class GeeView {
       this.welcome();
     }
     this.toEnd(true);
+    // Replies get their full height only once their Markdown is drawn.
+    const newest = this.log.lastElementChild;
+    void Promise.all(this.drawing).then(() => {
+      if (this.log.lastElementChild === newest) {
+        this.toEnd(true);
+      }
+    });
   }
 
   // ---- past chats ---------------------------------------------------------
@@ -511,14 +521,17 @@ export class GeeView {
       return;
     }
     this.drawPast('loading');
+    const drawn = this.pastDrawn;
     void this.actions.listChats().then(chats => {
-      if (this.pastOpen) {
+      // An answer that comes after a newer list (a chat was deleted meanwhile) is out of date.
+      if (this.pastOpen && this.pastDrawn === drawn) {
         this.drawPast(chats);
       }
     });
   }
 
   private drawPast(chats: IChatSummary[] | null | 'loading', problem?: string): void {
+    this.pastDrawn++;
     const head = el('div', 'kg-gee-past-head');
     head.append(
       el('span', 'kg-gee-past-title', 'Past chats'),
@@ -574,7 +587,10 @@ export class GeeView {
           }
         });
       });
-      const no = button('kg-gee-link', 'Keep', () => ask.replaceWith(row));
+      const no = button('kg-gee-link', 'Keep', () => {
+        ask.replaceWith(row);
+        drop.focus();
+      });
       ask.append(el('span', 'kg-gee-past-question', `Delete \u201C${chat.title}\u201D?`), yes, no);
       row.replaceWith(ask);
       no.focus();
@@ -587,6 +603,8 @@ export class GeeView {
   }
 
   addUser(text: string, cell: string | null): void {
+    // A question asked from a cell while the list is open: show the chat it goes to.
+    this.showPast(false);
     this.dropWelcome();
     const row = el('div', 'kg-gee-msg kg-gee-user');
     if (cell) {
@@ -613,7 +631,7 @@ export class GeeView {
     const draw = () => {
       queued = 0;
       if (prose) {
-        this.actions.renderMarkdown(prose, written);
+        this.drawing.push(this.actions.renderMarkdown(prose, written));
         this.toEnd();
       }
     };
@@ -674,6 +692,7 @@ export class GeeView {
   }
 
   focusInput(text?: string): void {
+    this.showPast(false);
     if (text !== undefined) {
       this.input.value = text;
       this.grow();
@@ -811,5 +830,9 @@ export class GeeView {
   private readonly past: HTMLButtonElement;
   private readonly pastBox: HTMLElement;
   private pastOpen = false;
+  /** Counts what the list has shown, to tell a late answer from a current one. */
+  private pastDrawn = 0;
+  /** The Markdown being drawn for the replies on screen. */
+  private drawing: Array<Promise<void>> = [];
   private currentChat = '';
 }

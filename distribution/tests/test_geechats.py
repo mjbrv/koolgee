@@ -1,5 +1,6 @@
 """Past Ask Gee chats: kept on this computer, per account."""
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from tornado.httpclient import HTTPClientError
@@ -83,6 +84,44 @@ def test_a_lost_or_damaged_list_is_built_again_from_the_chats(tmp_path):
     assert isinstance(json.loads((tmp_path / geechats.INDEX_FILE).read_text(encoding="utf-8")), list)
 
 
+def test_a_chat_missing_from_the_list_is_found_again(tmp_path):
+    # Another koolGee window wrote the list without knowing of this chat.
+    geechats.save_chat(tmp_path, "chat-0001", chat("One"))
+    before = (tmp_path / geechats.INDEX_FILE).read_bytes()
+    geechats.save_chat(tmp_path, "chat-0002", chat("Two"))
+    (tmp_path / geechats.INDEX_FILE).write_bytes(before)
+    assert sorted(c["title"] for c in geechats.list_chats(tmp_path)) == ["One", "Two"]
+    # And a listed chat whose file is gone is not listed.
+    (tmp_path / "chat-0001.json").unlink()
+    assert [c["title"] for c in geechats.list_chats(tmp_path)] == ["Two"]
+
+
+def test_chats_saved_at_the_same_time_are_all_listed(tmp_path):
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(lambda n: geechats.save_chat(tmp_path, f"chat-{n:04d}", chat(f"Chat {n}")), range(40)))
+    index = json.loads((tmp_path / geechats.INDEX_FILE).read_text(encoding="utf-8"))
+    assert len(index) == len(geechats.list_chats(tmp_path)) == 40
+    assert not list(tmp_path.glob("*.part"))
+
+
+def test_half_an_emoji_does_not_stop_a_save(tmp_path):
+    geechats.save_chat(tmp_path, "chat-0001", chat(title="cut \ud83d", words="caf\u00e9 \ud83d"))
+    assert geechats.list_chats(tmp_path)[0]["title"] == "cut ?"
+    assert geechats.read_chat(tmp_path, "chat-0001")["transcript"][0]["text"] == "caf\u00e9 ?"
+
+
+def test_a_delete_that_fails_says_so(tmp_path, monkeypatch):
+    geechats.save_chat(tmp_path, "chat-0001", chat())
+
+    def locked(self, missing_ok=False):
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(geechats.Path, "unlink", locked)
+    with pytest.raises(OSError):
+        geechats.delete_chat(tmp_path, "chat-0001")
+    assert len(geechats.list_chats(tmp_path)) == 1
+
+
 def test_titles_are_one_short_line(tmp_path):
     saved = geechats.save_chat(tmp_path, "chat-0001", chat(title="  many\n\nlines " + "x" * 500))
     assert saved["title"].startswith("many lines x") and len(saved["title"]) == geechats.MAX_TITLE
@@ -137,7 +176,22 @@ async def test_the_server_refuses_what_it_cannot_keep(jp_fetch, gee_home, monkey
     with pytest.raises(HTTPClientError) as big:
         await jp_fetch("koolgee", "gee", "chats", "chat-0001", method="PUT", body=json.dumps(chat(words="x" * 500)))
     assert big.value.code == 413
+    # Just under the limit as sent, just over it once the dates are added: still "too long".
+    body = json.dumps(chat(), separators=(",", ":"))
+    monkeypatch.setattr(geechats, "MAX_CHAT_BYTES", len(body) + 5)
+    with pytest.raises(HTTPClientError) as near:
+        await jp_fetch("koolgee", "gee", "chats", "chat-0001", method="PUT", body=body)
+    assert near.value.code == 413
     # An id that could name a file outside the folder never reaches the handler.
     with pytest.raises(HTTPClientError) as odd:
         await jp_fetch("koolgee", "gee", "chats", "..%2F..%2Fx", method="PUT", body=json.dumps(chat()))
     assert odd.value.code == 404
+
+
+async def test_a_chat_is_not_saved_for_someone_else(jp_fetch, gee_home):
+    gee.write_token("t2", "bob@example.test")
+    body = json.dumps({**chat(), "account": "ada@example.test"})
+    with pytest.raises(HTTPClientError) as other:
+        await jp_fetch("koolgee", "gee", "chats", "chat-0001", method="PUT", body=body)
+    assert other.value.code == 409
+    assert json.loads((await jp_fetch("koolgee", "gee", "chats")).body) == {"chats": []}

@@ -496,7 +496,12 @@ export function chatTitle(transcript: ReadonlyArray<TranscriptItem>): string {
   if (!words) {
     return 'Chat';
   }
-  return words.length > CHAT_TITLE_CHARS ? `${words.slice(0, CHAT_TITLE_CHARS - 1).trimEnd()}\u2026` : words;
+  if (words.length <= CHAT_TITLE_CHARS) {
+    return words;
+  }
+  // Not cut in the middle of an emoji, which is two characters to JavaScript.
+  const cut = words.slice(0, CHAT_TITLE_CHARS - 1).replace(/[\uD800-\uDBFF]$/, '');
+  return `${cut.trimEnd()}\u2026`;
 }
 
 const isText = (value: unknown): value is string => typeof value === 'string';
@@ -602,7 +607,8 @@ export function whenLabel(iso: string, now = new Date()): string {
   if (then.getTime() >= startOfToday) {
     return `${Math.floor(minutes / 60)} h ago`;
   }
-  if (then.getTime() >= startOfToday - 86_400_000) {
+  // By the calendar: the day the clocks change is not 24 hours long.
+  if (then.getTime() >= new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime()) {
     return 'Yesterday';
   }
   return then.toLocaleDateString(undefined, {

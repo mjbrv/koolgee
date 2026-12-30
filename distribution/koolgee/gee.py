@@ -177,8 +177,9 @@ class StatusHandler(GeeHandler):
         status, data = await call("GET", "/v1/me", token=token)
         if status == 200:
             email = email_of(data)
-            if email and email != read_email():
-                # A sign-in saved by an older version did not say whose it was.
+            if email and read_token() == token and email != read_email():
+                # A sign-in saved by an older version did not say whose it was. (Signing out
+                # while the service was answering must not bring the sign-in back.)
                 write_token(token, email)
             return self.reply(200, {"configured": True, "signedIn": True, **data})
         if status == 401:
@@ -330,8 +331,15 @@ class ChatsHandler(GeeHandler):
         too_long = {"error": {"code": "too_large", "message": "This chat is too long to save."}}
         if len(self.request.body) > geechats.MAX_CHAT_BYTES:
             return self.reply(413, too_long)
+        sent = self.body()
+        account = sent.get("account")
+        if isinstance(account, str) and account and account != read_email():
+            # Someone else signed in since the question was asked: not theirs to keep.
+            return self.reply(409, {"error": {"code": "other_account", "message": "This chat belongs to another account."}})
         try:
-            saved = await in_thread(geechats.save_chat, folder, chat_id, self.body())
+            saved = await in_thread(geechats.save_chat, folder, chat_id, sent)
+        except geechats.ChatTooLong:
+            return self.reply(413, too_long)
         except geechats.BadChat as problem:
             return self.reply(400, {"error": {"code": "bad_request", "message": str(problem)}})
         except OSError:
