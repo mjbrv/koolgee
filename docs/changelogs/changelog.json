@@ -259,6 +259,15 @@
                            "summary":  "Ask Gee past chats",
                            "description":  "Ask Gee chats are now saved on the learner's own computer when a reply ends, and a Past chats list in the panel opens or deletes them. Nothing is sent to the Gee service.",
                            "file":  "docs/changelogs/2026-12-30/1. ask-gee-past-chats-2026-12-30-1208.md"
+                       },
+                       {
+                           "counter":  2,
+                           "time":  "12:43",
+                           "branch":  "ask-gee-chat-history",
+                           "commit":  "3555242",
+                           "summary":  "Past chats review fixes",
+                           "description":  "Fixes problems a review found in Ask Gee's past chats: chats stay with their own account, saves and deletes happen in order, failed deletes say so, and the list no longer hides a new question.",
+                           "file":  "docs/changelogs/2026-12-30/2. past-chats-review-fixes-2026-12-30-1243.md"
                        }
                    ]
 }
