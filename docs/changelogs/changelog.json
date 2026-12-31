@@ -269,5 +269,16 @@
                            "description":  "Fixes problems a review found in Ask Gee's past chats: chats stay with their own account, saves and deletes happen in order, failed deletes say so, and the list no longer hides a new question.",
                            "file":  "docs/changelogs/2026-12-30/2. past-chats-review-fixes-2026-12-30-1243.md"
                        }
+                   ],
+    "2026-12-31":  [
+                       {
+                           "counter":  1,
+                           "time":  "11:45",
+                           "branch":  "terminal-button",
+                           "commit":  "36d304f",
+                           "summary":  "Terminal button and Run in terminal",
+                           "description":  "Adds a Terminal button with a choice of shells to the command bar and a Run in terminal button on the commands a lesson shows, so common tools are one click away for learners.",
+                           "file":  "docs/changelogs/2026-12-31/1. terminal-button-and-run-in-terminal-2026-12-31-1145.md"
+                       }
                    ]
 }
