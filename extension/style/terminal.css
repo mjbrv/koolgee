@@ -1,0 +1,120 @@
+/* ==========================================================================
+   The Terminal button in the command bar and "Run in terminal" on a lesson's
+   commands (src/terminalbutton.ts). Both show only where terminals work
+   (data-kg-terminal on the body); the menu of shells only where there is
+   more than one to pick from (data-kg-shells).
+   ========================================================================== */
+
+.kg-cb-term-group {
+  display: none;
+}
+
+body[data-kg-terminal='on'] .kg-cb-term-group {
+  display: inline-flex;
+  flex: none;
+  align-items: stretch;
+  box-sizing: border-box;
+  height: 28px;
+  border: 1px solid var(--jp-border-color2);
+  border-radius: 8px;
+  background: var(--jp-layout-color1);
+}
+
+.kg-cb-term,
+.kg-cb-term-pick {
+  display: inline-flex;
+  align-items: center;
+  border: none;
+  background: transparent;
+  color: var(--jp-ui-font-color1);
+  font: inherit;
+  cursor: pointer;
+}
+
+.kg-cb-term {
+  gap: 6px;
+  padding: 0 10px 0 8px;
+  border-radius: 7px;
+}
+
+.kg-cb-term-pick {
+  display: none;
+  padding: 0 5px;
+  border-left: 1px solid var(--jp-border-color2);
+  border-radius: 0 7px 7px 0;
+  color: var(--jp-ui-font-color2);
+}
+
+body[data-kg-shells='on'] .kg-cb-term-pick {
+  display: inline-flex;
+}
+
+body[data-kg-shells='on'] .kg-cb-term {
+  padding-right: 8px;
+  border-radius: 7px 0 0 7px;
+}
+
+.kg-cb-term:hover,
+.kg-cb-term-pick:hover,
+.kg-cb-term-pick[aria-expanded='true'] {
+  background: color-mix(in srgb, var(--jp-ui-font-color1) 9%, transparent);
+  color: var(--jp-ui-font-color0);
+}
+
+.kg-cb-term:focus-visible,
+.kg-cb-term-pick:focus-visible {
+  outline: 2px solid var(--jp-brand-color1);
+  outline-offset: 1px;
+}
+
+/* Narrow windows: the button shrinks to its icon, as the search does. */
+@media (max-width: 760px) {
+  .kg-cb-term-text {
+    display: none;
+  }
+
+  .kg-cb-term,
+  body[data-kg-shells='on'] .kg-cb-term {
+    padding: 0 6px;
+  }
+}
+
+/* ---------- "Run in terminal" on a block of commands ---------- */
+.jp-RenderedMarkdown pre.kg-term-block {
+  position: relative;
+}
+
+.kg-run-term {
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  z-index: 1;
+  height: 22px;
+  padding: 0 9px;
+  border: 1px solid color-mix(in srgb, var(--course-accent) 40%, transparent);
+  border-radius: 999px;
+  cursor: pointer;
+  font-family: var(--jp-ui-font-family);
+  font-size: var(--jp-ui-font-size0);
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--course-run-ink);
+  /* Solid, so a long first line does not show through. */
+  background: color-mix(in srgb, var(--course-accent) 12%, var(--jp-layout-color0));
+  user-select: none;
+}
+
+.kg-run-term:hover {
+  background: color-mix(in srgb, var(--course-accent) 24%, var(--jp-layout-color0));
+}
+
+.kg-run-term:focus-visible {
+  outline: 2px solid var(--jp-brand-color1);
+  outline-offset: 1px;
+}
+
+@media print {
+  .kg-run-term {
+    display: none;
+  }
+}

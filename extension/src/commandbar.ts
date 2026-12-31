@@ -1,6 +1,7 @@
 /**
  * The command bar along the top: a ☰ menu, the course › lesson breadcrumb, a
- * search box (Ctrl K) and a spot for the learner's account. Plain DOM; index.ts
+ * search box (Ctrl K), the Terminal button and a spot for the learner's
+ * account. Plain DOM; index.ts
  * decides what goes in the menu, what the search finds and what each pick does.
  */
 import { ICrumbs } from './mode';
@@ -14,6 +15,10 @@ const svg = (body: string, size = 16): string =>
 
 export const ICON_MENU = svg('<path d="M4 6.5h16M4 12h16M4 17.5h16"/>');
 export const ICON_SEARCH = svg('<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/>');
+export const ICON_TERMINAL = svg(
+  '<rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="m7 10 3 2.5L7 15M12.5 15H17"/>'
+);
+const ICON_CARET = svg('<path d="m7 10 5 5 5-5"/>', 12);
 export const ICON_PERSON = svg('<circle cx="12" cy="8.5" r="3.5"/><path d="M5 19.5a7 7 0 0 1 14 0"/>');
 const ICON_KIND: Record<ISearchItem['kind'], string> = {
   lesson: svg(
@@ -48,6 +53,10 @@ export interface ICommandBarActions {
   search(): void;
   /** Open Ask Gee, the AI helper. */
   askGee(): void;
+  /** Show the terminal, opening one if there is none. */
+  terminal(): void;
+  /** Open the menu of shells a new terminal can use. */
+  pickTerminal(): void;
 }
 
 /** Fills `host` with the bar; returns a function that redraws the breadcrumb. */
@@ -77,6 +86,26 @@ export function buildCommandBar(
   find.setAttribute('aria-label', 'Search lessons, files and commands');
   find.addEventListener('click', () => actions.search());
 
+  // Shows only where terminals work, and the menu only with more than one shell
+  // to pick from (style/terminal.css, keyed to data-kg-terminal and
+  // data-kg-shells on the body; see terminalbutton.ts).
+  const terminal = el('span', 'kg-cb-term-group');
+  const term = el('button', 'kg-cb-term');
+  term.type = 'button';
+  term.innerHTML = ICON_TERMINAL;
+  term.append(el('span', 'kg-cb-term-text', 'Terminal'));
+  term.title = 'Show the terminal, where commands are typed';
+  term.setAttribute('aria-label', 'Terminal');
+  term.addEventListener('click', () => actions.terminal());
+  const pick = el('button', 'kg-cb-term-pick');
+  pick.type = 'button';
+  pick.innerHTML = ICON_CARET;
+  pick.title = 'Choose which shell a new terminal uses';
+  pick.setAttribute('aria-label', 'Choose a terminal');
+  pick.setAttribute('aria-haspopup', 'menu');
+  pick.addEventListener('click', () => actions.pickTerminal());
+  terminal.append(term, pick);
+
   // Shows only where Ask Gee is set up (style/gee.css, keyed to data-kg-gee on the body).
   const gee = el('button', 'kg-cb-gee');
   gee.type = 'button';
@@ -93,7 +122,7 @@ export function buildCommandBar(
   account.setAttribute('aria-label', 'Your Ask Gee account');
   account.addEventListener('click', () => actions.askGee());
 
-  host.append(menu, nav, find, gee, account);
+  host.append(menu, nav, find, terminal, gee, account);
 
   return (c: ICrumbs) => {
     nav.replaceChildren();

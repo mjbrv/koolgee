@@ -126,6 +126,7 @@ import { buildCommandBar, SearchBox } from './commandbar';
 import { CMD_SIDEBAR_LABELS, sidebarLabels } from './sidebar';
 import { lessonEnd, renderLessonEnd } from './lessonend';
 import { CMD_SLIDES, slideMode } from './slidemode';
+import { CMD_TERMINAL, CMD_TERMINAL_PICK, terminalButton } from './terminalbutton';
 import { askGee, CMD_ASK_GEE, CMD_GEE_FIX } from './gee';
 import { aboutText, CMD_OPEN_FOLDER, DESKTOP_COMMANDS, DesktopAction, desktopAction } from './desktopapp';
 import { addPlainStatus, frontWidget, IPlainStatus, notebookToolbar } from './notebookchrome';
@@ -3485,6 +3486,7 @@ const courseNav: JupyterFrontEndPlugin<void> = {
       burger.addItem({ command: CMD_SHOW_LESSONS });
       burger.addItem({ command: CMD_SEARCH });
       burger.addItem({ command: CMD_OPEN_FOLDER });
+      burger.addItem({ command: CMD_TERMINAL });
       burger.addItem({ type: 'separator' });
       const mode = readMode(document.body.dataset.kgMode);
       for (const menu of mainMenuBar(app)?.menus ?? []) {
@@ -3507,7 +3509,9 @@ const courseNav: JupyterFrontEndPlugin<void> = {
         if (app.commands.hasCommand(CMD_ASK_GEE)) {
           void app.commands.execute(CMD_ASK_GEE);
         }
-      }
+      },
+      terminal: () => void app.commands.execute(CMD_TERMINAL),
+      pickTerminal: () => void app.commands.execute(CMD_TERMINAL_PICK)
     });
 
     function updateCrumbs(): void {
@@ -3655,6 +3659,7 @@ const courseNav: JupyterFrontEndPlugin<void> = {
       add(CMD_SHOW_LESSONS, {}, undefined);
       add(CMD_SIMPLE_MODE, {}, undefined);
       add(CMD_SLIDES, {}, undefined);
+      add(CMD_TERMINAL, {}, undefined);
       const walk = (menu: Menu, trail: string[], depth: number) => {
         for (const item of menu.items) {
           if (item.type === 'command') {
@@ -3781,6 +3786,7 @@ export default [
   notebookToolbar,
   slideMode,
   sidebarLabels,
+  terminalButton,
   askGee,
   updateNoticePlugin
 ];
