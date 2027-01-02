@@ -20,7 +20,6 @@ import {
   blockFamily,
   chosenShell,
   commandText,
-  forPlatform,
   hasPlaceholder,
   IShellList,
   keystrokes,
@@ -28,10 +27,11 @@ import {
   Platform,
   platformOf,
   readShells,
+  runningTerminal,
   SHELL_KEY,
   ShellFamily,
   terminalFor,
-  withoutComments
+  typedText
 } from './terminal';
 
 /** Show the terminal; with `{ shell }`, open a new one with that shell. */
@@ -81,8 +81,12 @@ export const terminalButton: JupyterFrontEndPlugin<void> = {
   activate: (app: JupyterFrontEnd, tracker: INotebookTracker) => {
     const server = app.serviceManager.serverSettings;
     let list: IShellList = NO_SHELLS;
-    /** The shell of each terminal koolGee started, by terminal name. */
-    const shellOf = new Map<string, string>();
+    /**
+     * The shell of each terminal tab koolGee opened or found again. By tab, not
+     * by the terminal's name: the server gives a closed terminal's name to the
+     * next one, which may be JupyterLab's own.
+     */
+    const shellOf = new WeakMap<Widget, string>();
     /** When each terminal tab was last in front, by widget id. */
     const lastUsed = new Map<string, number>();
     let clock = 0;
@@ -99,6 +103,34 @@ export const terminalButton: JupyterFrontEndPlugin<void> = {
       const url = server.baseUrl.replace(/\/?$/, '/') + 'koolgee/' + path;
       // fetch must not be called as a method of the settings object (see updates.ts).
       return server.fetch.call(null, url, { ...server.init, ...init, headers });
+    }
+
+    /** Why the server refused, in its words where it gave any. */
+    async function reason(response: Response): Promise<string> {
+      try {
+        const message = (await response.json())?.message;
+        if (typeof message === 'string' && message) {
+          return message;
+        }
+      } catch {
+        // No JSON in the answer.
+      }
+      return `The server answered ${response.status}.`;
+    }
+
+    /** The server's shells, and the shell of each terminal koolGee started. */
+    function fetchShells(): Promise<IShellList> {
+      return request('shells')
+        .then(async response => (response.ok ? readShells(await response.json()) : NO_SHELLS))
+        .catch(() => NO_SHELLS);
+    }
+
+    /** One press at a time: the next one waits, and finds the terminal the first one opened. */
+    let turn: Promise<unknown> = Promise.resolve();
+    function inTurn<T>(act: () => Promise<T>): Promise<T> {
+      const next = turn.then(act, act);
+      turn = next.catch(() => undefined);
+      return next;
     }
 
     const labelOf = (shell: string | undefined): string | undefined =>
@@ -125,7 +157,7 @@ export const terminalButton: JupyterFrontEndPlugin<void> = {
      * the shell calls its window: on Windows, the whole path of powershell.exe.
      */
     function nameTab(tab: TerminalTab): void {
-      const label = labelOf(shellOf.get(tab.content.session.name));
+      const label = labelOf(shellOf.get(tab));
       if (!label || tab.content.hasClass('kg-named-terminal')) {
         return;
       }
@@ -156,32 +188,21 @@ export const terminalButton: JupyterFrontEndPlugin<void> = {
       }
     }
 
-    /** Open a terminal with this shell (null: JupyterLab's own) in the bottom panel. */
-    async function open(shell: string | null): Promise<TerminalTab | null> {
-      let name: string | undefined;
-      if (shell) {
-        try {
-          const response = await request('terminal', {
-            method: 'POST',
-            body: JSON.stringify({ shell })
-          });
-          if (response.ok) {
-            name = String((await response.json()).name);
-            shellOf.set(name, shell);
-          }
-        } catch {
-          // No answer: JupyterLab's own terminal opens instead.
-        }
-      }
-      let tab: Widget | null;
+    /** JupyterLab's tab for a terminal on the server (no name: a new one of JupyterLab's own). */
+    async function attach(name: string | undefined): Promise<TerminalTab | null> {
       try {
-        tab = (await app.commands.execute(CMD_STOCK_TERMINAL, name ? { name } : {})) as Widget | null;
+        const tab = (await app.commands.execute(CMD_STOCK_TERMINAL, name ? { name } : {})) as Widget | null;
+        return isTerminal(tab) ? tab : null;
       } catch (error) {
         void errorPopup('The terminal could not open', error);
         return null;
       }
-      if (!isTerminal(tab)) {
-        return null;
+    }
+
+    /** Put a terminal's tab in the bottom panel, in front. */
+    function place(tab: TerminalTab, shell: string | null | undefined): TerminalTab {
+      if (shell) {
+        shellOf.set(tab, shell);
       }
       lastUsed.set(tab.id, ++clock);
       adopt(tab);
@@ -195,6 +216,75 @@ export const terminalButton: JupyterFrontEndPlugin<void> = {
       return tab;
     }
 
+    /** Start a terminal with this shell (null: JupyterLab's own) in the bottom panel. */
+    async function open(shell: string | null): Promise<TerminalTab | null> {
+      let name: string | undefined;
+      if (shell) {
+        // The server offered this shell. When it cannot start, say so: another
+        // shell in its place would run the learner's commands differently.
+        try {
+          const response = await request('terminal', {
+            method: 'POST',
+            body: JSON.stringify({ shell })
+          });
+          if (!response.ok) {
+            throw new Error(await reason(response));
+          }
+          name = String((await response.json()).name);
+        } catch (error) {
+          void errorPopup(`${labelOf(shell) ?? 'The terminal'} could not start`, error);
+          return null;
+        }
+      }
+      const tab = await attach(name);
+      if (!tab) {
+        if (name) {
+          // Started, but with no tab to show it in: do not leave it running.
+          void app.serviceManager.terminals.shutdown(name).catch(() => undefined);
+        }
+        return null;
+      }
+      return place(tab, shell);
+    }
+
+    /**
+     * A terminal that is still running with its tab closed (closing a tab does
+     * not stop the terminal), back in a tab: the newest with this shell, or
+     * with `any`, failing that, the newest of all. Null when there is none.
+     */
+    async function revive(shell: string | null, any = false): Promise<TerminalTab | null> {
+      const manager = app.serviceManager.terminals;
+      let names: string[];
+      try {
+        await manager.refreshRunning();
+        names = Array.from(manager.running(), model => model.name);
+      } catch {
+        return null;
+      }
+      const shown = new Set(terminals().map(t => t.content.session.name));
+      names = names.filter(name => !shown.has(name));
+      if (!names.length) {
+        return null;
+      }
+      const started = (await fetchShells()).terminals;
+      const name = runningTerminal(names, started, shell) ?? (any ? names[names.length - 1] : null);
+      const tab = name ? await attach(name) : null;
+      return tab && name ? place(tab, started[name]) : null;
+    }
+
+    /** A terminal with this shell: one still running without a tab, else a new one. */
+    async function obtain(
+      shell: string | null,
+      any = false
+    ): Promise<{ tab: TerminalTab; fresh: boolean } | null> {
+      const again = await revive(shell, any);
+      if (again) {
+        return { tab: again, fresh: false };
+      }
+      const tab = await open(shell);
+      return tab ? { tab, fresh: true } : null;
+    }
+
     /** Bring the terminal used last to the front, or open one. */
     async function show(): Promise<void> {
       const [latest] = terminals();
@@ -202,7 +292,7 @@ export const terminalButton: JupyterFrontEndPlugin<void> = {
         adopt(latest);
         app.shell.activateById(latest.id);
       } else {
-        await open(chosenShell(list, storedShell()));
+        await obtain(chosenShell(list, storedShell()), true);
       }
     }
 
@@ -234,7 +324,7 @@ export const terminalButton: JupyterFrontEndPlugin<void> = {
       const running = terminals();
       const target = terminalFor(
         family,
-        running.map(t => ({ name: t.content.session.name, shell: shellOf.get(t.content.session.name) })),
+        running.map(t => ({ name: t.content.session.name, shell: shellOf.get(t) })),
         list,
         storedShell()
       );
@@ -246,20 +336,15 @@ export const terminalButton: JupyterFrontEndPlugin<void> = {
           app.shell.activateById(tab.id);
         }
       } else {
-        tab = await open(target.open);
-        if (tab) {
-          await shellStarted(tab.content.session);
+        const got = await obtain(target.open);
+        tab = got?.tab;
+        if (got?.fresh) {
+          await shellStarted(got.tab.content.session);
         }
       }
       if (tab && !tab.isDisposed) {
         lastUsed.set(tab.id, ++clock);
-        // A lesson may show the Mac and the Windows way side by side: only this
-        // terminal's lines are typed.
-        const shell = shellOf.get(tab.content.session.name);
-        let text = forPlatform(command, platformOf(shell, computer()));
-        if (shell === 'cmd') {
-          text = withoutComments(text);
-        }
+        const text = typedText(command, family, shellOf.get(tab), computer());
         if (text) {
           tab.content.session.send({ type: 'stdin', content: [keystrokes(text)] });
         }
@@ -281,14 +366,14 @@ export const terminalButton: JupyterFrontEndPlugin<void> = {
       execute: async args => {
         const shell = args['shell'] as string | undefined;
         if (!shell) {
-          return show();
+          return inTurn(show);
         }
         try {
           window.localStorage.setItem(SHELL_KEY, shell);
         } catch {
           // Storage blocked: the pick lasts for this terminal only.
         }
-        await open(shell);
+        await inTurn(() => open(shell));
       }
     });
 
@@ -336,6 +421,21 @@ export const terminalButton: JupyterFrontEndPlugin<void> = {
     });
 
     // ----- "Run in terminal" on the commands a lesson shows -----
+    /**
+     * What a block's button runs: its text as the learner reads it. Empty when
+     * there is nothing to run, a gap to fill in first ("git clone <repo-url>"),
+     * or markup that could hide part of the text from the reader: what is typed
+     * must be what is shown.
+     */
+    function blockCommand(code: HTMLElement): string {
+      if (code.querySelector('[style], [hidden]')) {
+        return '';
+      }
+      // innerText, unlike textContent, leaves out text that is not displayed.
+      const command = commandText(code.innerText ?? code.textContent ?? '');
+      return command && !hasPlaceholder(command) ? command : '';
+    }
+
     function decorate(root: HTMLElement): void {
       const blocks = root.querySelectorAll<HTMLElement>(
         '.jp-MarkdownCell .jp-RenderedMarkdown pre > code'
@@ -343,12 +443,7 @@ export const terminalButton: JupyterFrontEndPlugin<void> = {
       for (const code of Array.from(blocks)) {
         const pre = code.parentElement as HTMLElement;
         const family = blockFamily(code.className);
-        if (!family || pre.querySelector(':scope > .kg-run-term')) {
-          continue;
-        }
-        // Nothing to run, or a gap to fill in first ("git clone <repo-url>").
-        const shown = commandText(code.textContent ?? '');
-        if (!shown || hasPlaceholder(shown)) {
+        if (!family || pre.querySelector(':scope > .kg-run-term') || !blockCommand(code)) {
           continue;
         }
         const button = document.createElement('button');
@@ -359,10 +454,14 @@ export const terminalButton: JupyterFrontEndPlugin<void> = {
         button.addEventListener('click', ev => {
           ev.preventDefault();
           ev.stopPropagation();
+          // The second click of a double click would run the commands twice.
+          if (ev.detail > 1) {
+            return;
+          }
           // Read on the click: the cell may have been edited since.
-          const command = commandText(code.textContent ?? '');
-          if (command && !hasPlaceholder(command)) {
-            void run(command, family);
+          const command = blockCommand(code);
+          if (command) {
+            void inTurn(() => run(command, family));
           }
         });
         // A double click on a markdown cell opens it for editing.
@@ -390,9 +489,7 @@ export const terminalButton: JupyterFrontEndPlugin<void> = {
     }
 
     // ----- Start -----
-    const shells = request('shells')
-      .then(async response => (response.ok ? readShells(await response.json()) : NO_SHELLS))
-      .catch(() => NO_SHELLS);
+    const shells = fetchShells();
 
     // JupyterLab's terminal extension, where there is one, has started by now.
     void app.restored.then(async () => {
@@ -400,11 +497,14 @@ export const terminalButton: JupyterFrontEndPlugin<void> = {
         return;
       }
       list = await shells;
-      for (const [name, id] of Object.entries(list.terminals)) {
-        shellOf.set(name, id);
+      // The terminals that came back with the page: the server knows their shells.
+      for (const tab of terminals()) {
+        const shell = list.terminals[tab.content.session.name];
+        if (shell) {
+          shellOf.set(tab, shell);
+        }
+        adopt(tab);
       }
-      // The terminals that came back with the page.
-      terminals().forEach(adopt);
       document.body.dataset.kgTerminal = 'on';
       if (list.shells.length > 1) {
         document.body.dataset.kgShells = 'on';

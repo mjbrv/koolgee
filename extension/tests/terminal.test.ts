@@ -13,6 +13,8 @@ import {
   readShells,
   splitComment,
   terminalFor,
+  runningTerminal,
+  typedText,
   withoutComments
 } from '../src/terminal';
 
@@ -338,5 +340,64 @@ describe('withoutComments', () => {
       'uv add httpx\nuv sync'
     );
     expect(withoutComments('git commit -m "Fix #12"')).toBe('git commit -m "Fix #12"');
+  });
+});
+
+describe('what the code review found', () => {
+  it('reads a drive-path command that redirects as a command, not as a prompt', () => {
+    expect(commandText('C:\\Python312\\python.exe app.py > out.txt')).toBe(
+      'C:\\Python312\\python.exe app.py > out.txt'
+    );
+    expect(commandText('C:\\tools\\run.exe 2> errors.txt\necho done')).toBe(
+      'C:\\tools\\run.exe 2> errors.txt\necho done'
+    );
+    // Real prompts are still taken off, with or without spaces in the folder.
+    expect(commandText('C:\\course> dir > files.txt\nsample output')).toBe('dir > files.txt');
+    expect(commandText('C:\\Program Files\\Git> git status')).toBe('git status');
+    expect(commandText('C:\\> dir')).toBe('dir');
+  });
+
+  it('takes a comment for a platform label only when it says nothing else', () => {
+    expect(platformNamed('installs WSL')).toBeNull();
+    expect(platformNamed('starts a Linux container')).toBeNull();
+    expect(platformNamed('Install the Windows build tools')).toBeNull();
+    expect(platformNamed('On Windows only')).toBe('windows');
+    expect(platformNamed('for macOS users')).toBe('unix');
+    expect(platformNamed('Windows (PowerShell)')).toBe('windows');
+    expect(platformNamed('macOS/Linux:')).toBe('unix');
+    expect(platformNamed('Windows: use the Scripts folder')).toBe('windows');
+    // The command is for everyone, so it is typed whatever the terminal.
+    expect(forPlatform('wsl --install   # installs WSL', 'windows')).toBe('wsl --install   # installs WSL');
+    expect(forPlatform('docker run ubuntu   # starts a Linux container', 'windows')).toBe(
+      'docker run ubuntu   # starts a Linux container'
+    );
+  });
+
+  it('types a tab as spaces and leaves out keys that are not text', () => {
+    expect(keystrokes('pip install \\\n\tpandas')).toBe('pip install \\\r    pandas\r');
+    expect(keystrokes('echo a\x1b[2Jb\x03')).toBe('echo a[2Jb\r');
+  });
+
+  it('types a Command Prompt block as it stands', () => {
+    expect(typedText('echo Issue #12 fixed >> notes.txt', 'cmd', 'cmd', 'windows')).toBe(
+      'echo Issue #12 fixed >> notes.txt'
+    );
+    // A block for any shell loses its comments there, and only there.
+    expect(typedText('pip install x   # the client', 'any', 'cmd', 'windows')).toBe('pip install x');
+    expect(typedText('pip install x   # the client', 'any', 'powershell', 'windows')).toBe(
+      'pip install x   # the client'
+    );
+    // A terminal koolGee did not start is taken for this computer's.
+    expect(typedText('ls   # macOS/Linux\ndir   # Windows', 'any', undefined, 'windows')).toBe('dir   # Windows');
+  });
+
+  it('finds a terminal that is still running with its tab closed', () => {
+    const started = { '1': 'powershell', '2': 'gitbash', '4': 'powershell' };
+    expect(runningTerminal(['1', '2', '3', '4'], started, 'powershell')).toBe('4');
+    expect(runningTerminal(['1', '2', '3'], started, 'gitbash')).toBe('2');
+    expect(runningTerminal(['1', '2', '3'], started, 'cmd')).toBeNull();
+    // No shell asked for: one of JupyterLab's own.
+    expect(runningTerminal(['1', '2', '3'], started, null)).toBe('3');
+    expect(runningTerminal([], started, 'powershell')).toBeNull();
   });
 });

@@ -39,6 +39,8 @@ class Shell:
 POSIX_LABELS = {"zsh": "Zsh", "bash": "Bash", "fish": "Fish"}
 # How long `wsl --list` may take before WSL is left off the list.
 WSL_TIMEOUT = 5
+# What WSL lists that is not a Linux for a person to work in: Docker's own.
+WSL_NOT_FOR_PEOPLE = ("docker-desktop", "rancher-desktop")
 
 
 def git_bash(env, which, is_file) -> str | None:
@@ -71,9 +73,15 @@ def wsl_has_linux(wsl: str) -> bool:
         )
     except (OSError, subprocess.SubprocessError):
         return False
-    # WSL answers in UTF-16.
-    names = done.stdout.decode("utf-16-le", errors="ignore").replace("\x00", "").strip()
-    return done.returncode == 0 and bool(names)
+    return done.returncode == 0 and bool(linux_names(done.stdout))
+
+
+def linux_names(listing: bytes) -> list[str]:
+    """The Linux systems in the answer of `wsl --list --quiet` that a person can open."""
+    # WSL answers in UTF-16, or in UTF-8 where WSL_UTF8 is set.
+    text = listing.decode("utf-16-le" if b"\x00" in listing else "utf-8", errors="ignore")
+    names = [line.strip("\ufeff \t\r") for line in text.splitlines()]
+    return [name for name in names if name and not name.lower().startswith(WSL_NOT_FOR_PEOPLE)]
 
 
 def windows_shells(env, which, is_file, has_linux=wsl_has_linux) -> list[Shell]:
@@ -97,8 +105,23 @@ def windows_shells(env, which, is_file, has_linux=wsl_has_linux) -> list[Shell]:
     return found
 
 
-def posix_shells(env, which, is_file, etc_shells: str = "") -> list[Shell]:
-    """The learner's own `$SHELL` first, then zsh, bash and fish from /etc/shells."""
+def started_from_terminal() -> bool:
+    """Whether koolGee was started from a terminal, not from a desktop icon or a hub."""
+    try:
+        return bool(sys.stdout and sys.stdout.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
+def posix_shells(env, which, is_file, etc_shells: str = "", login: bool = False) -> list[Shell]:
+    """The learner's own `$SHELL` first, then zsh, bash and fish from /etc/shells.
+
+    `login` starts each as a login shell, which reads the learner's profile. That is
+    for a koolGee not started from a terminal, where nothing has set PATH up yet.
+    Started from a terminal, PATH is set up already, and a login shell would build
+    it again (on a Mac, with the system's folders first), so `pip` would no longer
+    be the notebooks'. Jupyter's own terminal follows the same rule.
+    """
     own = env.get("SHELL", "")
     paths = [own] if own else []
     paths += [line.strip() for line in etc_shells.splitlines() if line.strip().startswith("/")]
@@ -107,8 +130,7 @@ def posix_shells(env, which, is_file, etc_shells: str = "") -> list[Shell]:
         name = os.path.basename(path)
         if name in found or not is_file(path) or (path != own and name not in POSIX_LABELS):
             continue
-        # A login shell, so the learner's profile (and its PATH) is read.
-        found[name] = Shell(name, POSIX_LABELS.get(name, name), (path, "-l"))
+        found[name] = Shell(name, POSIX_LABELS.get(name, name), (path, "-l") if login else (path,))
     if not found:
         sh = which("sh")
         if sh:
@@ -124,7 +146,9 @@ def find_shells() -> list[Shell]:
         etc_shells = Path("/etc/shells").read_text(encoding="utf-8", errors="ignore")
     except OSError:
         etc_shells = ""
-    return posix_shells(os.environ, shutil.which, os.path.isfile, etc_shells)
+    return posix_shells(
+        os.environ, shutil.which, os.path.isfile, etc_shells, login=not started_from_terminal()
+    )
 
 
 _found: list[Shell] | None = None

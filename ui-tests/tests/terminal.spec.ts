@@ -1,4 +1,4 @@
-import { expect, Page, test } from '@playwright/test';
+import { APIRequestContext, expect, Page, test } from '@playwright/test';
 
 import { TOKEN } from '../settings.mjs';
 
@@ -79,4 +79,36 @@ test('Run in terminal types a lesson command into a terminal', async ({ page, re
   // A second run uses the terminal that is open.
   await run.click();
   await expect(terminals(page)).toHaveCount(1);
+});
+
+const running = async (request: APIRequestContext): Promise<number> =>
+  (await (await request.get(`/api/terminals?token=${TOKEN}`)).json()).length;
+
+test('a double click on the Terminal button opens one terminal', async ({ page, request }) => {
+  await open(page);
+  await page.locator('.kg-cb-term').dblclick();
+  await expect(terminals(page)).toBeVisible();
+  // Long enough for a second terminal to have shown up, had one been started.
+  await page.waitForTimeout(1500);
+  await expect(terminals(page)).toHaveCount(1);
+  expect(await running(request)).toBe(1);
+});
+
+test('a terminal whose tab was closed comes back, in place of a new one', async ({ page, request }) => {
+  await open(page);
+  await page.locator('.kg-cb-term').click();
+  await expect(terminals(page)).toBeVisible();
+
+  // Closing the tab does not stop the terminal.
+  await page.evaluate(() => {
+    for (const tab of (window as any).jupyterapp.shell.widgets('down')) {
+      tab.close();
+    }
+  });
+  await expect(terminals(page)).toHaveCount(0);
+  expect(await running(request)).toBe(1);
+
+  await page.locator('.kg-cb-term').click();
+  await expect(terminals(page)).toBeVisible();
+  expect(await running(request)).toBe(1);
 });

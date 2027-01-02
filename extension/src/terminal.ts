@@ -102,8 +102,12 @@ export function fits(family: ShellFamily, shell: string | undefined): boolean {
   return family === 'any' || shell === 'cmd';
 }
 
-/** "$ ", "PS> ", "PS C:\course> " or "C:\course> " in front of a command. */
-const PROMPT = /^\s*(?:\$|PS(?: [^>\n]*)?>|[A-Za-z]:\\[^>\n]*>)\s+/;
+/**
+ * "$ ", "PS> ", "PS C:\course> " or "C:\course> " in front of a command. A
+ * folder's `>` follows its name directly: "C:\tools\run.exe app.py > out.txt"
+ * and "... 2> errors.txt" are commands that redirect, not prompts.
+ */
+const PROMPT = /^\s*(?:\$|PS(?: [^>\n]*)?>|[A-Za-z]:\\(?![^>\n]* [12]?>)[^>\n]*>)\s+/;
 /** A line that carries on to the next: "\" in bash, "`" in PowerShell, "^" in cmd. */
 const CARRIES_ON = /[\\`^]\s*$/;
 
@@ -175,14 +179,32 @@ export function platformOf(shell: string | null | undefined, fallback: Platform)
   return shell === 'powershell' || shell === 'pwsh' || shell === 'cmd' ? 'windows' : 'unix';
 }
 
-const NAMES_WINDOWS = /\b(?:windows|powershell|pwsh|cmd|command prompt)\b/i;
-const NAMES_UNIX = /\b(?:mac ?os|mac|linux|unix|ubuntu|wsl|zsh)\b/i;
+const NAMES_WINDOWS = 'windows|powershell|pwsh|cmd|command prompt';
+const NAMES_UNIX = 'mac ?os|mac|linux|unix|ubuntu|wsl|zsh';
+/** Words a label may hold beside the names: "On Windows only", "for macOS users". */
+const LABEL_WORDS = 'on|for|in|and|or|only|users?|the|with|using|terminal|shell';
+const words = (names: string, flags: string) => new RegExp(`\\b(?:${names})\\b`, flags);
 
-/** The platform a comment names ("macOS / Linux", "Windows PowerShell"); null for none or both. */
+/** The platform a label names, when the text is a label and nothing more. */
+function labelled(text: string): Platform | null {
+  const windows = words(NAMES_WINDOWS, 'i').test(text);
+  const unix = words(NAMES_UNIX, 'i').test(text);
+  if (windows === unix) {
+    return null;
+  }
+  const rest = text.replace(words(`${NAMES_WINDOWS}|${NAMES_UNIX}|${LABEL_WORDS}`, 'gi'), ' ');
+  return /[A-Za-z0-9]/.test(rest) ? null : windows ? 'windows' : 'unix';
+}
+
+/**
+ * The platform a comment is a label for ("macOS / Linux", "Windows PowerShell",
+ * "Windows: use the Scripts folder"); null for none or both. A comment that
+ * only mentions a platform ("installs WSL", "starts a Linux container") is a
+ * note about the command, not a label: its command is for everyone.
+ */
 export function platformNamed(comment: string): Platform | null {
-  const windows = NAMES_WINDOWS.test(comment);
-  const unix = NAMES_UNIX.test(comment);
-  return windows === unix ? null : windows ? 'windows' : 'unix';
+  const colon = comment.indexOf(':');
+  return labelled(comment) ?? (colon > 0 ? labelled(comment.slice(0, colon)) : null);
 }
 
 /**
@@ -286,9 +308,34 @@ export function withoutComments(command: string): string {
     .join('\n');
 }
 
-/** The keys that type `command` and press Enter after each line. */
+/**
+ * The keys that type `command` and press Enter after each line. A tab becomes
+ * spaces (typed at a prompt, a tab asks the shell to complete the word), and
+ * other keys that are not text, such as Escape, are left out.
+ */
 export function keystrokes(command: string): string {
-  return command.split('\n').join('\r') + '\r';
+  const text = command.replace(/\t/g, '    ').replace(/[\x00-\x09\x0b-\x1f\x7f]/g, '');
+  return text.split('\n').join('\r') + '\r';
+}
+
+/**
+ * What is typed for a block in the shell with this id (`fallback`: the platform
+ * of a terminal koolGee did not start). A lesson may show the Mac and the
+ * Windows way side by side: only this terminal's lines are typed. The Command
+ * Prompt has no `#` comments, so those of a block written for any shell are
+ * left out there, while a block written for it is typed as it stands.
+ */
+export function typedText(
+  command: string,
+  family: ShellFamily,
+  shell: string | null | undefined,
+  fallback: Platform
+): string {
+  if (family === 'cmd') {
+    return command;
+  }
+  const text = forPlatform(command, platformOf(shell, fallback));
+  return shell === 'cmd' ? withoutComments(text) : text;
 }
 
 /** A terminal that is open, with its shell when koolGee started it. */
@@ -330,4 +377,19 @@ export function terminalFor(
     }
   }
   return { open: chosenShell(list, stored) };
+}
+
+/**
+ * The terminal to show again in place of starting a new one: the newest of
+ * `running` (terminal names, oldest first, that have no tab) with this shell.
+ * `started` gives the shell of each terminal koolGee started; `shell` null asks
+ * for one of JupyterLab's own. Null when there is none.
+ */
+export function runningTerminal(
+  running: ReadonlyArray<string>,
+  started: Readonly<Record<string, string>>,
+  shell: string | null
+): string | null {
+  const fit = running.filter(name => (started[name] ?? null) === shell);
+  return fit.length ? fit[fit.length - 1] : null;
 }

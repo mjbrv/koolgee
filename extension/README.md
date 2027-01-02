@@ -25,8 +25,9 @@ Around the course:
 - **Terminal button** in the command bar: opens a terminal in a panel under the lesson, where it
   stays while lessons open and close. Inside koolGee the arrow beside it lists the shells the computer
   has (PowerShell, Command Prompt, Git Bash and WSL on Windows; zsh, bash and fish elsewhere); the one
-  picked is used from then on, and `python` and `pip` there are the ones the notebooks use. Shown
-  only where terminals work, so not on a JupyterLite site
+  picked is used from then on, and `python` and `pip` there are the ones the notebooks use. Closing
+  the terminal's tab does not stop it: the button brings it back. Shown only where terminals work,
+  so not on a JupyterLite site
 - **Run in terminal** on the commands a lesson shows: a fenced block marked `bash`, `sh`, `shell`,
   `console`, `powershell` or `cmd` in a markdown cell gets a button that types it into the terminal
   and runs it. A `$ ` or `PS> ` prompt is left out, with the output lines of such a block; a

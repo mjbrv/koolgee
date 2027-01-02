@@ -69,14 +69,32 @@ def test_powershell_7_and_comspec():
 ETC_SHELLS = "# List of acceptable shells\n\n/bin/bash\n/bin/csh\n/bin/sh\n/bin/zsh\n/usr/local/bin/fish\n"
 
 
-def posix(env, files, etc_shells=ETC_SHELLS):
-    return shells.posix_shells(env, {"sh": "/bin/sh"}.get, lambda path: path in set(files), etc_shells)
+def posix(env, files, etc_shells=ETC_SHELLS, login=False):
+    return shells.posix_shells(
+        env, {"sh": "/bin/sh"}.get, lambda path: path in set(files), etc_shells, login
+    )
 
 
 def test_mac_lists_the_learners_shell_first_then_the_others():
     found = posix({"SHELL": "/bin/zsh"}, {"/bin/zsh", "/bin/bash", "/bin/csh", "/bin/sh"})
     assert [(s.id, s.label) for s in found] == [("zsh", "Zsh"), ("bash", "Bash")]
-    assert found[0].argv == ("/bin/zsh", "-l")
+    # Started from a terminal: PATH is set up, and a login shell would build it again.
+    assert found[0].argv == ("/bin/zsh",)
+
+
+def test_a_koolgee_not_started_from_a_terminal_opens_login_shells():
+    found = posix({"SHELL": "/bin/zsh"}, {"/bin/zsh", "/bin/bash"}, login=True)
+    assert [s.argv for s in found] == [("/bin/zsh", "-l"), ("/bin/bash", "-l")]
+
+
+def test_docker_alone_is_not_a_linux_to_open():
+    utf16 = lambda text: text.encode("utf-16-le")
+    assert shells.linux_names(utf16("docker-desktop\r\ndocker-desktop-data\r\n")) == []
+    assert shells.linux_names(utf16("Ubuntu\r\ndocker-desktop\r\n")) == ["Ubuntu"]
+    assert shells.linux_names(utf16("rancher-desktop\r\nUbuntu-24.04\r\n")) == ["Ubuntu-24.04"]
+    # WSL_UTF8=1 makes WSL answer in UTF-8.
+    assert shells.linux_names(b"Debian\n") == ["Debian"]
+    assert shells.linux_names(b"") == []
 
 
 def test_an_unusual_login_shell_is_still_offered():
