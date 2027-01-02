@@ -280,5 +280,16 @@
                            "description":  "Adds a Terminal button with a choice of shells to the command bar and a Run in terminal button on the commands a lesson shows, so common tools are one click away for learners.",
                            "file":  "docs/changelogs/2026-12-31/1. terminal-button-and-run-in-terminal-2026-12-31-1145.md"
                        }
+                   ],
+    "2027-01-02":  [
+                       {
+                           "counter":  1,
+                           "time":  "08:49",
+                           "branch":  "terminal-button",
+                           "commit":  "37a3340",
+                           "summary":  "Terminal button review fixes",
+                           "description":  "Fixes eleven problems a review found in the Terminal button and Run in terminal: wrong or skipped commands, a second terminal on a double press, silent fallback to another shell, and shells left running out of sight.",
+                           "file":  "docs/changelogs/2027-01-02/1. terminal-button-review-fixes-2027-01-02-0849.md"
+                       }
                    ]
 }
