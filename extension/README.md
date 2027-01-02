@@ -22,6 +22,20 @@ Around the course:
   lessons, files and commands
 - **Simple / Full mode**: Simple hides the tools a learner does not need; Full brings back all of
   JupyterLab
+- **Terminal button** in the command bar: opens a terminal in a panel under the lesson, where it
+  stays while lessons open and close. Inside koolGee the arrow beside it lists the shells the computer
+  has (PowerShell, Command Prompt, Git Bash and WSL on Windows; zsh, bash and fish elsewhere); the one
+  picked is used from then on, and `python` and `pip` there are the ones the notebooks use. Closing
+  the terminal's tab does not stop it: the button brings it back. Shown only where terminals work,
+  so not on a JupyterLite site
+- **Run in terminal** on the commands a lesson shows: a fenced block marked `bash`, `sh`, `shell`,
+  `console`, `powershell` or `cmd` in a markdown cell gets a button that types it into the terminal
+  and runs it. A `$ ` or `PS> ` prompt is left out, with the output lines of such a block; a
+  `powershell` or `cmd` block goes to a terminal of that kind. Where a block shows two ways, only
+  the lines for the terminal's platform are typed: a comment naming a platform (`# macOS / Linux`,
+  `# Windows`) marks the lines under it, or the line it ends, and a commented-out command marked
+  for the terminal's platform is put back. A block with a gap to fill in, such as
+  `git clone <repo-url>`, gets no button
 - **Friendlier notebook toolbar** in Simple mode: labelled **Run all** (it becomes **Stop** while code
   runs) and **Restart** buttons, the rest in a **⋯** menu, and a kernel pill ("Python ready",
   "Running…", "Disconnected – reconnect") in place of the kernel name and circle
